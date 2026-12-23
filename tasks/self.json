@@ -1,0 +1,96 @@
+{
+  "project": "..",
+  "timeout": 360,
+  "requirement": "验证 Harness 任务创建、源码隔离、失败复测与证据核验",
+  "include": [
+    "harness/*.py",
+    "harness/assets/*",
+    "tests/*.py",
+    "产品守则.md",
+    "AGENTS.md"
+  ],
+  "require_count": true,
+  "required_files": [
+    "harness/__main__.py",
+    "tests/test_harness.py",
+    "tests/test_agents.py",
+    "tests/test_modules.py",
+    "tests/test_convergence.py",
+    "tests/test_scheduler.py",
+    "tests/test_investigation.py",
+    "tests/test_release.py",
+    "tests/test_alerts.py",
+    "tests/test_workspace.py",
+    "tests/test_history_limit.py",
+    "tests/test_workflow.py",
+    "tests/test_budget.py",
+    "tests/test_epic.py",
+    "tests/test_guard.py",
+    "tests/test_evidence.py",
+    "tests/test_doctor.py",
+    "tests/test_bootstrap.py",
+    "tests/test_routing.py",
+    "tests/test_hosts.py",
+    "tests/test_lifecycle_e2e.py",
+    "tests/test_diffing.py",
+    "tests/test_context.py",
+    "tests/test_metrics.py",
+    "tests/test_acceptance.py",
+    "harness/assets/SKILL.md",
+    "harness/assets/plan-template.md",
+    "产品守则.md",
+    "AGENTS.md"
+  ],
+  "readonly_files": [
+    "harness/assets/plan-template.md",
+    "harness/assets/verification-gap.md",
+    "harness/assets/edge-case-hunter.md",
+    "harness/assets/ORIGINS.md",
+    "harness/assets/*.LICENSE"
+  ],
+  "acceptance": [
+    {
+      "id": "AC-1",
+      "title": "拒绝使用过期源码、缺失证据及未验证结构化验收条件",
+      "tests": [
+        "test_stale_approval",
+        "test_evidence_is_required_across_sessions",
+        "test_structured_unverified_criterion_blocks_pass_and_accept_until_bound_test_added"
+      ]
+    },
+    {
+      "id": "AC-2",
+      "title": "外部 Coding Agent 直接改动也能捕获真实 diff、执行门禁与跨轮增量复审",
+      "tests": [
+        "test_p0_direct_workspace_secret_blocks_referee_without_change_patch",
+        "test_p0_cross_round_external_agent_convergence_requires_verbatim_snippet",
+        "test_p0_incremental_repair_review_focuses_only_newly_fixed_files"
+      ]
+    },
+    {
+      "id": "AC-3",
+      "title": "隔离源码快照、Git 提交导出与实际工作区互不污染",
+      "tests": [
+        "test_ref_does_not_include_local_fix",
+        "test_scope_and_readonly"
+      ]
+    },
+    {
+      "id": "AC-4",
+      "title": "静态 AST 依赖分析与跨任务使用统计真实可用",
+      "tests": [
+        "test_developer_harness_guard_change_discovers_callers_and_tests",
+        "test_cli_history_and_jobs_stats_json"
+      ]
+    }
+  ],
+  "command": [
+    "{python}",
+    "-m",
+    "unittest",
+    "discover",
+    "-s",
+    "tests",
+    "-v"
+  ]
+}

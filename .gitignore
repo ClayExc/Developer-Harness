@@ -1,0 +1,26 @@
+# Local run outputs
+__pycache__/
+.pytest_cache/
+.harness/
+*.egg-info/
+/build/
+/dist/
+/.venv/
+*.zip
+*.whl
+*.tar.gz
+*.log
+*.sqlite*
+*.db
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.kdbx
+.coverage
+.idea/
+.vscode/
+.DS_Store

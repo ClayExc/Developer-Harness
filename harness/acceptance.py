@@ -1,0 +1,582 @@
+"""需求验收矩阵引擎：测试是证据，需求才是验收对象。
+
+将任务中的验收条件（支持纯文字或带 tests / assertions / files 证据锚点的结构化对象）
+与本轮真实执行的 JUnit、单测日志、业务观测断言和源码快照做确定性核验，
+绝不允许未绑定证据或未运行的条件被口头标绿。
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import re
+from xml.etree import ElementTree as ET
+
+from .evidence import Incomplete, _evaluate_rule, resolve_field, validate_assertions
+from .source import relative
+
+_CRITERION_KEYS = frozenset({"id", "title", "tests", "assertions", "files"})
+_UNITTEST_HEAD_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s+\(([^()\s]+)\)\s*(?:\.\.\.\s*(.+))?$")
+_PYTEST_V_RE = re.compile(r"^(\S+?::\S+)\s+(PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)\b")
+_STATUS_LABEL = {
+    "PASS": "✅ 通过",
+    "FAILED": "❌ 未通过",
+    "UNVERIFIED": "⚠️ 未验证",
+    "OUT_OF_SCOPE": "⏭️ 本轮未覆盖",
+}
+
+
+def _clean_str_list(value, field_name: str, index: int) -> list[str]:
+    if value is None:
+        return []
+    if not isinstance(value, list) or not all(isinstance(item, str) and item.strip() for item in value):
+        raise Incomplete(f"验收条件 acceptance[{index}].{field_name} 必须是非空字符串列表")
+    return [item.strip() for item in value]
+
+
+def validate_acceptance(items) -> list[dict]:
+    """校验并规范化 task['acceptance']（兼容纯字符串与结构化验收条件对象）。"""
+    if items is None:
+        return []
+    if not isinstance(items, list):
+        raise Incomplete("无效列表 acceptance")
+    normalized: list[dict] = []
+    seen_ids: set[str] = set()
+    for idx, raw in enumerate(items):
+        if isinstance(raw, str):
+            title = raw.strip()
+            if not title:
+                raise Incomplete("无效列表 acceptance")
+            cid = f"AC-{idx + 1}"
+            while cid in seen_ids:
+                cid = f"{cid}-dup"
+            seen_ids.add(cid)
+            normalized.append({
+                "id": cid,
+                "title": title,
+                "structured": False,
+                "tests": [],
+                "assertions": [],
+                "files": [],
+            })
+            continue
+        if not isinstance(raw, dict):
+            raise Incomplete(f"验收条件 acceptance[{idx}] 必须是字符串或对象")
+        unknown = set(raw) - _CRITERION_KEYS
+        if unknown:
+            raise Incomplete(f"验收条件 acceptance[{idx}] 包含不支持的字段: {', '.join(sorted(unknown))}")
+        title = raw.get("title")
+        if not isinstance(title, str) or not title.strip():
+            raise Incomplete(f"验收条件 acceptance[{idx}] 缺少非空 title")
+        cid_raw = raw.get("id")
+        if cid_raw is not None:
+            if not isinstance(cid_raw, str) or not cid_raw.strip():
+                raise Incomplete(f"验收条件 acceptance[{idx}].id 必须是非空字符串")
+            cid = cid_raw.strip()
+        else:
+            cid = f"AC-{idx + 1}"
+        if cid in seen_ids:
+            raise Incomplete(f"验收条件编号重复: {cid}")
+        seen_ids.add(cid)
+        files = _clean_str_list(raw.get("files"), "files", idx)
+        norm_files = [relative(p).as_posix() for p in files]
+        normalized.append({
+            "id": cid,
+            "title": title.strip(),
+            "structured": True,
+            "tests": _clean_str_list(raw.get("tests"), "tests", idx),
+            "assertions": _clean_str_list(raw.get("assertions"), "assertions", idx),
+            "files": norm_files,
+        })
+    return normalized
+
+
+def _parse_junit_outcomes(xml_path: Path) -> dict[str, str]:
+    outcomes: dict[str, str] = {}
+    if not xml_path.is_file():
+        return outcomes
+    try:
+        root = ET.parse(xml_path).getroot()
+    except (ET.ParseError, OSError):
+        return outcomes
+    for case in root.iter("testcase"):
+        name = (case.get("name") or "").strip()
+        if not name:
+            continue
+        cls = (case.get("classname") or "").strip()
+        full = f"{cls}::{name}" if cls else name
+        if case.find("failure") is not None or case.find("error") is not None:
+            status = "FAILED"
+        elif case.find("skipped") is not None:
+            status = "SKIPPED"
+        else:
+            status = "PASS"
+        outcomes[full] = status
+    return outcomes
+
+
+def _classify_unittest_tail(tail: str) -> str | None:
+    low = tail.strip().lower()
+    if low == "ok" or low.startswith("expected failure"):
+        return "PASS"
+    if low.startswith("fail") or low.startswith("error") or low.startswith("unexpected success"):
+        return "FAILED"
+    if low.startswith("skipped"):
+        return "SKIPPED"
+    return None
+
+
+def _parse_log_outcomes(log_path: Path) -> dict[str, str]:
+    outcomes: dict[str, str] = {}
+    if not log_path.is_file():
+        return outcomes
+    try:
+        text = log_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return outcomes
+    pending_key: str | None = None
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        pm = _PYTEST_V_RE.match(line)
+        if pm:
+            nodeid, raw_st = pm.group(1), pm.group(2)
+            outcomes[nodeid] = "PASS" if raw_st in {"PASSED", "XFAIL"} else ("SKIPPED" if raw_st == "SKIPPED" else "FAILED")
+            pending_key = None
+            continue
+        um = _UNITTEST_HEAD_RE.match(line)
+        if um:
+            key = um.group(2)
+            tail = um.group(3)
+            if tail is not None:
+                st = _classify_unittest_tail(tail)
+                if st:
+                    outcomes[key] = st
+                pending_key = None
+            else:
+                pending_key = key
+            continue
+        if pending_key and "... " in line:
+            tail = line.rsplit("... ", 1)[-1]
+            st = _classify_unittest_tail(tail)
+            if st:
+                outcomes[pending_key] = st
+                pending_key = None
+    return outcomes
+
+
+def _collect_test_outcomes(out: Path, result: dict) -> tuple[dict[str, str], str]:
+    junit_map = _parse_junit_outcomes(out / "tests.xml")
+    if junit_map:
+        return junit_map, "JUnit"
+    log_map = _parse_log_outcomes(out / "command.log")
+    if log_map:
+        return log_map, "单测日志"
+    passed = result.get("passed")
+    if isinstance(passed, list) and passed:
+        return {str(name): "PASS" for name in passed}, "JUnit"
+    return {}, "无测试明细"
+
+
+def _match_test_ref(ref: str, outcomes: dict[str, str]) -> tuple[str | None, str | None]:
+    """返回 (matched_name, status)；若无法唯一匹配则返回 (None, reason)。"""
+    if not outcomes:
+        return None, "missing"
+    if ref in outcomes:
+        return ref, outcomes[ref]
+    norm_ref = ref.replace("\\", "/")
+    if norm_ref in outcomes:
+        return norm_ref, outcomes[norm_ref]
+    # Support dotted unittest or pytest-style suffix matching ONLY when unambiguous.
+    suffixes = (f".{norm_ref}", f"::{norm_ref}")
+    if "::" in norm_ref:
+        mod_part, fn_part = norm_ref.split("::", 1)
+        dot_form = f"{mod_part.replace('/', '.').removesuffix('.py')}.{fn_part}"
+        suffixes = (*suffixes, dot_form, f".{dot_form}")
+    hits = [
+        name for name in outcomes
+        if name == norm_ref or any(name.endswith(suf) for suf in suffixes)
+    ]
+    if len(hits) == 1:
+        return hits[0], outcomes[hits[0]]
+    if len(hits) > 1:
+        return None, f"ambiguous:{len(hits)}"
+    return None, "missing"
+
+
+def _load_observation(out: Path) -> dict | None:
+    obs_path = out / "observation.json"
+    if not obs_path.is_file():
+        return None
+    try:
+        data = json.loads(obs_path.read_text(encoding="utf-8-sig"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def _check_assertion_ref(ref: str, task: dict, observation: dict | None) -> tuple[str, str]:
+    if observation is None:
+        return "UNVERIFIED", f"缺少运行观测 observation.json（无法核验断言 {ref}）"
+    spec = task.get("assertions")
+    matched_rules = []
+    if isinstance(spec, dict):
+        try:
+            validated = validate_assertions(spec)
+        except Incomplete:
+            validated = {"require": [], "degraded_when": []}
+        for kind in ("degraded_when", "require"):
+            for rule in validated[kind]:
+                if rule.get("field") == ref or rule.get("label") == ref:
+                    matched_rules.append((kind, rule))
+    if matched_rules:
+        passed_descs: list[str] = []
+        for kind, rule in matched_rules:
+            try:
+                ok, desc = _evaluate_rule(observation, rule, strict_missing=(kind == "require"))
+            except Incomplete as exc:
+                return "UNVERIFIED", f"断言证据缺失: {exc}"
+            if kind == "degraded_when" and ok:
+                return "FAILED", f"命中降级断言: {desc}"
+            if kind == "require" and not ok:
+                return "FAILED", f"业务断言未通过: {desc}"
+            if kind == "require" and ok:
+                passed_descs.append(desc)
+        if passed_descs:
+            return "PASS", f"业务断言通过: {'；'.join(passed_descs)}"
+        return "PASS", f"未命中降级断言: {ref}"
+
+    found, value = resolve_field(observation, ref)
+    if not found:
+        return "UNVERIFIED", f"观测数据缺少字段 `{ref}`"
+    if value is False or value is None:
+        return "FAILED", f"观测字段 `{ref}` 为 {value!r}"
+    return "PASS", f"观测字段 `{ref}`={value!r}"
+
+
+def evaluate_acceptance(task: dict, result: dict, out: Path) -> dict | None:
+    """对照本轮真实执行结果与产物，确定性评估每条需求验收条件。"""
+    criteria = validate_acceptance(task.get("acceptance", []))
+    if not criteria:
+        return None
+
+    outcomes, test_source = _collect_test_outcomes(Path(out), result)
+    observation = _load_observation(Path(out))
+    snapshot_files = result.get("files") if isinstance(result.get("files"), dict) else {}
+    run_status = result.get("status")
+
+    evaluated: list[dict] = []
+    for item in criteria:
+        evidence: list[str] = []
+        failures: list[str] = []
+        missing: list[str] = []
+        has_anchors = bool(item["tests"] or item["assertions"] or item["files"])
+
+        if not has_anchors:
+            missing.append("未绑定自动化测试、业务断言或文件证据")
+        else:
+            for rel in item["files"]:
+                if rel in snapshot_files:
+                    evidence.append(f"快照含文件 `{rel}`")
+                else:
+                    failures.append(f"快照缺少必需文件 `{rel}`")
+
+            for ref in item["tests"]:
+                matched_name, st = _match_test_ref(ref, outcomes)
+                if matched_name is None:
+                    if st and st.startswith("ambiguous:"):
+                        missing.append(f"测试 `{ref}` 匹配不唯一（{st}）")
+                    elif not outcomes:
+                        missing.append(f"本轮未产出测试明细，无法核验测试 `{ref}`")
+                    else:
+                        missing.append(f"未在{test_source}中找到已执行测试 `{ref}`")
+                elif st == "PASS":
+                    evidence.append(f"{test_source}通过 `{matched_name}`")
+                elif st == "SKIPPED":
+                    missing.append(f"测试被跳过 `{matched_name}`")
+                else:
+                    failures.append(f"{test_source}失败 `{matched_name}`")
+
+            for ref in item["assertions"]:
+                st, detail = _check_assertion_ref(ref, task, observation)
+                if st == "PASS":
+                    evidence.append(detail)
+                elif st == "FAILED":
+                    failures.append(detail)
+                else:
+                    missing.append(detail)
+
+        if failures:
+            status = "FAILED"
+        elif missing or not has_anchors:
+            status = "UNVERIFIED"
+        elif run_status == "MISSING_FILES":
+            status = "FAILED"
+            failures.append(f"本轮检查缺少必需文件：{result.get('detail', '')}")
+        else:
+            status = "PASS"
+
+        evaluated.append({
+            "id": item["id"],
+            "title": item["title"],
+            "structured": item["structured"],
+            "status": status,
+            "evidence": evidence,
+            "failures": failures,
+            "missing": missing,
+        })
+
+    passed = sum(1 for row in evaluated if row["status"] == "PASS")
+    failed = sum(1 for row in evaluated if row["status"] == "FAILED")
+    unverified = sum(1 for row in evaluated if row["status"] == "UNVERIFIED")
+    structured_rows = [row for row in evaluated if row["structured"]]
+    return {
+        "total": len(evaluated),
+        "passed": passed,
+        "failed": failed,
+        "unverified": unverified,
+        "has_structured": bool(structured_rows),
+        "structured_total": len(structured_rows),
+        "structured_passed": sum(1 for row in structured_rows if row["status"] == "PASS"),
+        "structured_failed": sum(1 for row in structured_rows if row["status"] == "FAILED"),
+        "structured_unverified": sum(1 for row in structured_rows if row["status"] == "UNVERIFIED"),
+        "items": evaluated,
+    }
+
+
+def _escape_cell(text: str) -> str:
+    return text.replace("|", "\\|").replace("\r", " ").replace("\n", " ").strip()
+
+
+def format_acceptance_markdown(summary: dict | None) -> str:
+    """将需求验收矩阵渲染为直观的 Markdown 表格。"""
+    if not summary or not summary.get("items"):
+        return ""
+    lines = [
+        "## 需求验收矩阵",
+        "",
+        (
+            f"**结论：共 {summary['total']} 项验收条件 — "
+            f"✅ 通过 {summary['passed']} 项 · ❌ 未通过 {summary['failed']} 项 · ⚠️ 未验证 {summary['unverified']} 项**"
+        ),
+        "",
+        "| 编号 | 验收条件 | 结果 | 证据依据 |",
+        "|---|---|---|---|",
+    ]
+    for row in summary["items"]:
+        badge = _STATUS_LABEL.get(row["status"], row["status"])
+        details = [*row.get("failures", ()), *row.get("missing", ()), *row.get("evidence", ())]
+        basis = "；".join(details) if details else "—"
+        lines.append(
+            f"| {_escape_cell(row['id'])} | {_escape_cell(row['title'])} | {badge} | {_escape_cell(basis)} |"
+        )
+    if summary.get("has_structured") and (summary["structured_failed"] or summary["structured_unverified"]):
+        lines.extend([
+            "",
+            "> 测试是证据，需求才是验收对象：尚有结构化验收条件未通过或缺少证据，建议补齐对应验证后再交付。",
+        ])
+    return "\n".join(lines) + "\n"
+
+
+def format_plan_acceptance_markdown(items) -> str:
+    """在 plan.md 中展示编码前冻结的需求验收条件及其已绑定证据锚点。"""
+    criteria = validate_acceptance(items)
+    if not criteria:
+        return ""
+    lines = [
+        "## 需求验收条件（编码前冻结）",
+        "",
+        "| 编号 | 验收条件 | 已绑定证据锚点 |",
+        "|---|---|---|",
+    ]
+    for item in criteria:
+        anchors: list[str] = []
+        if item["tests"]:
+            anchors.append("测试: " + "、".join(f"`{t}`" for t in item["tests"]))
+        if item["assertions"]:
+            anchors.append("断言: " + "、".join(f"`{a}`" for a in item["assertions"]))
+        if item["files"]:
+            anchors.append("文件: " + "、".join(f"`{f}`" for f in item["files"]))
+        anchor_text = "；".join(anchors) if anchors else "⚠️ 尚未绑定测试或断言（建议开发时补齐）"
+        lines.append(
+            f"| {_escape_cell(item['id'])} | {_escape_cell(item['title'])} | {_escape_cell(anchor_text)} |"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def contracts_path(repo: Path) -> Path:
+    return Path(repo) / ".harness" / "contracts.json"
+
+
+def load_contracts(repo: Path) -> dict[str, dict]:
+    path = contracts_path(repo)
+    if path.is_symlink() or not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, TypeError):
+        return {}
+    contracts = data.get("contracts") if isinstance(data, dict) else None
+    if not isinstance(contracts, dict):
+        return {}
+    return {
+        str(k): v for k, v in contracts.items()
+        if isinstance(v, dict) and isinstance(v.get("title"), str) and v["title"].strip()
+    }
+
+
+def record_contracts(repo: Path, task: dict, result: dict, accepted_at: str) -> list[str]:
+    """将本次已验收通过且绑定真实证据的结构化验收条件沉淀为项目活契约。"""
+    acc = result.get("acceptance")
+    if not isinstance(acc, dict) or not acc.get("has_structured"):
+        return []
+    criteria = {item["id"]: item for item in validate_acceptance(task.get("acceptance", []))}
+    passed_ids = {
+        row["id"] for row in acc.get("items", ())
+        if isinstance(row, dict) and row.get("structured") and row.get("status") == "PASS"
+    }
+    to_store: dict[str, dict] = {}
+    for cid in sorted(passed_ids):
+        item = criteria.get(cid)
+        if not item or not (item["tests"] or item["assertions"] or item["files"]):
+            continue
+        to_store[cid] = {
+            "id": cid,
+            "title": item["title"],
+            "tests": list(item["tests"]),
+            "assertions": list(item["assertions"]),
+            "files": list(item["files"]),
+            "source_requirement": str(task.get("requirement") or ""),
+            "accepted_run": str(result.get("id") or ""),
+            "accepted_at": str(accepted_at),
+        }
+    if not to_store:
+        return []
+    path = contracts_path(repo)
+    if path.is_symlink():
+        return []
+    existing = load_contracts(repo)
+    existing.update(to_store)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {"version": 1, "contracts": dict(sorted(existing.items()))}
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf8")
+    tmp.replace(path)
+    return sorted(to_store)
+
+
+def evaluate_contracts(repo: Path, task: dict, result: dict, out: Path) -> dict | None:
+    """对照项目已沉淀的历史业务契约检查本次改动是否造成回归。"""
+    saved = load_contracts(repo)
+    if not saved:
+        return None
+    current_ids = {item["id"] for item in validate_acceptance(task.get("acceptance", []))}
+    candidates = [saved[cid] for cid in sorted(saved) if cid not in current_ids]
+    if not candidates:
+        return None
+
+    outcomes, test_source = _collect_test_outcomes(Path(out), result)
+    observation = _load_observation(Path(out))
+    snapshot_files = result.get("files") if isinstance(result.get("files"), dict) else {}
+    repo_root = Path(repo)
+
+    evaluated: list[dict] = []
+    for item in candidates:
+        evidence: list[str] = []
+        failures: list[str] = []
+        missing: list[str] = []
+        in_scope_checks = 0
+
+        for rel in item.get("files") or ():
+            if rel in snapshot_files:
+                in_scope_checks += 1
+                evidence.append(f"快照含文件 `{rel}`")
+            elif not (repo_root / relative(rel)).is_file():
+                in_scope_checks += 1
+                failures.append(f"历史契约必需文件已缺失 `{rel}`")
+
+        for ref in item.get("tests") or ():
+            matched_name, st = _match_test_ref(ref, outcomes)
+            if matched_name is None:
+                continue
+            in_scope_checks += 1
+            if st == "PASS":
+                evidence.append(f"{test_source}通过 `{matched_name}`")
+            elif st == "SKIPPED":
+                missing.append(f"历史契约测试被跳过 `{matched_name}`")
+            else:
+                failures.append(f"历史契约测试失败 `{matched_name}`")
+
+        if observation is not None:
+            for ref in item.get("assertions") or ():
+                in_scope_checks += 1
+                st, detail = _check_assertion_ref(ref, task, observation)
+                if st == "PASS":
+                    evidence.append(detail)
+                elif st == "FAILED":
+                    failures.append(detail)
+                else:
+                    missing.append(detail)
+
+        if failures:
+            status = "FAILED"
+        elif missing:
+            status = "UNVERIFIED"
+        elif in_scope_checks == 0:
+            status = "OUT_OF_SCOPE"
+        else:
+            status = "PASS"
+
+        evaluated.append({
+            "id": item["id"],
+            "title": item["title"],
+            "status": status,
+            "evidence": evidence,
+            "failures": failures,
+            "missing": missing,
+            "accepted_run": item.get("accepted_run", ""),
+        })
+
+    return {
+        "total": len(evaluated),
+        "passed": sum(1 for r in evaluated if r["status"] == "PASS"),
+        "failed": sum(1 for r in evaluated if r["status"] == "FAILED"),
+        "unverified": sum(1 for r in evaluated if r["status"] == "UNVERIFIED"),
+        "out_of_scope": sum(1 for r in evaluated if r["status"] == "OUT_OF_SCOPE"),
+        "items": evaluated,
+    }
+
+
+def format_contracts_markdown(summary: dict | None) -> str:
+    """渲染历史已验收业务契约回归检查结果。"""
+    if not summary or not summary.get("items"):
+        return ""
+    active = [row for row in summary["items"] if row["status"] != "OUT_OF_SCOPE"]
+    lines = [
+        "## 历史业务契约回归检查",
+        "",
+        (
+            f"**已沉淀 {summary['total']} 项历史契约 — "
+            f"✅ 保持有效 {summary['passed']} 项 · ❌ 被破坏 {summary['failed']} 项 · "
+            f"⚠️ 未验证 {summary['unverified']} 项 · ⏭️ 本轮未覆盖 {summary['out_of_scope']} 项**"
+        ),
+    ]
+    if active:
+        lines.extend([
+            "",
+            "| 编号 | 历史业务要求 | 结果 | 依据 |",
+            "|---|---|---|---|",
+        ])
+        for row in active:
+            badge = _STATUS_LABEL.get(row["status"], row["status"])
+            details = [*row.get("failures", ()), *row.get("missing", ()), *row.get("evidence", ())]
+            basis = "；".join(details) if details else "—"
+            lines.append(
+                f"| {_escape_cell(row['id'])} | {_escape_cell(row['title'])} | {badge} | {_escape_cell(basis)} |"
+            )
+    if summary["failed"]:
+        lines.extend([
+            "",
+            f"> ⚠️ 本次改动破坏了 {summary['failed']} 项此前已验收的历史业务契约，请修复后复测。",
+        ])
+    return "\n".join(lines) + "\n"

@@ -1,0 +1,565 @@
+"""跨会话研发流程。开发者或 Codex 编写补丁和审查意见，程序核对证据。"""
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+from tempfile import TemporaryDirectory
+from time import sleep
+
+from . import acceptance, context, diffing, guard
+from .convergence import ReviewLedger
+from .integrations import ASSETS, route
+from .runner import checked, evidence_files, fingerprint, history, read, run, save
+from .source import prepare, relative
+from .verdict import parse_verdict
+from .workspace import revisions
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def snapshot(task, repo, ref=None):
+    record = {}
+    if "repositories" in task:
+        record["revisions"] = revisions(task, repo)
+    with TemporaryDirectory(prefix="harness-check-") as tmp:
+        missing = prepare(task, repo, ref, Path(tmp) / "work", record)
+    return record, missing
+
+
+def _read_principles(repo):
+    path = repo / "产品守则.md"
+    try:
+        if path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction()) or not path.is_file():
+            return None
+        resolved = path.resolve()
+        if not resolved.is_relative_to(repo.resolve()):
+            return None
+        text = resolved.read_text(encoding="utf8").strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    return text or None
+
+
+def _summarize_principles(text, limit=1500):
+    """Keep short guardrails verbatim; condense long constitutions for 30-second review scans."""
+    if len(text) <= limit:
+        return text
+    picked = []
+    size = 0
+    for line in text.splitlines():
+        s = line.strip()
+        if not s or s == "---":
+            continue
+        if s.startswith(("# ", "## ", "### ", "> ", "**")):
+            if size + len(line) + 1 > limit - 120:
+                break
+            picked.append(line)
+            size += len(line) + 1
+    body = "\n".join(picked).strip() if picked else text[: limit - 120].rstrip()
+    return body + "\n\n（已按审查要点精简，完整全文见项目根目录 `产品守则.md`）"
+
+
+def render_plan(task, base, policy):
+    template = (ASSETS / "plan-template.md").read_text(encoding="utf8")
+    criteria = acceptance.validate_acceptance(task.get("acceptance", []))
+    acceptance_lines = [
+        f"[{item['id']}] {item['title']}" if item["structured"] else item["title"]
+        for item in criteria
+    ]
+    fields = {
+        "Intent": task["requirement"],
+        "Boundaries & Constraints": "源码范围 " + "、".join(task["include"]),
+        "Code Map": "\n".join("- " + name for name in sorted(base["files"])),
+        "Tasks & Acceptance": "\n".join("- " + item for item in
+            [*task.get("required_files", []), *task.get("required_tests", []),
+             *acceptance_lines, "检查命令成功，证据有效并完成审查"]),
+        "Verification": subprocess.list2cmdline(task["command"]),
+    }
+    reasons = policy.get("reasons") or []
+    flow_line = f"流程 {policy['provider']} / {policy['tier']}"
+    if reasons:
+        flow_line += f"（{'；'.join(str(r) for r in reasons)}）"
+    header = [f"# {task['requirement']}", f"基准 {base.get('commit') or '工作区'}", flow_line]
+    for repo, commit in base.get("revisions", {}).items():
+        header.append(f"- {repo} · {commit} · {subprocess.list2cmdline(task['repositories'][repo])}")
+    for heading in re.findall(r"^## (.+)$", template, re.M):
+        if heading in fields:
+            header.extend(["## " + heading, fields[heading]])
+    plan_acc_md = acceptance.format_plan_acceptance_markdown(task.get("acceptance", []))
+    if plan_acc_md:
+        header.append(plan_acc_md.rstrip("\n"))
+    return "\n\n".join(header) + "\n"
+
+
+class Workflow:
+    def __init__(self, path):
+        self.path = path.resolve()
+        self.task = checked(read(self.path))
+        self.repo = (self.path.parent / self.task["project"]).resolve()
+        self.base = self.path.parent / ".harness" / self.path.name
+        self.key = fingerprint(self.task)
+        self.folder = self.base / "plans" / self.key
+
+    def plan(self, router=None):
+        plan = self.folder / "plan.md"
+        if plan.exists():
+            return plan
+        baseline, missing = snapshot(self.task, self.repo)
+        policy = route(self.task, router)
+        self.folder.mkdir(parents=True, exist_ok=True)
+        save(self.folder / "baseline.json", dict(**baseline, missing=missing, route=policy, at=now()))
+        diffing.save_baseline_files(self.repo, baseline["files"], self.folder / "baseline-files")
+        save(self.folder / "task.json", self.task)
+        plan.write_text(render_plan(self.task, baseline, policy), encoding="utf8")
+        return plan
+
+    def latest(self):
+        if not (self.folder / "plan.md").exists():
+            raise ValueError("请先为当前任务配置执行 plan")
+        result = next(history(self.base), None)
+        if not result or result["task_id"] != self.key or result["project"] != str(self.repo):
+            raise ValueError("请按当前任务配置重新 run")
+        return result, self.base / result["id"]
+
+    def current(self, result):
+        if evidence_files(self.base / result["id"]) != result.get("evidence"):
+            raise ValueError("本轮证据已缺失或改变，请重新执行检查")
+        ref = None if result["source"] == "工作区快照" else result["source"]
+        state, missing = snapshot(self.task, self.repo, ref)
+        if state.get("revisions") != result.get("revisions"):
+            raise ValueError("子仓库版本已变化，需要重新执行检查")
+        if missing or state["files"] != result.get("files") or state.get("commit") != result.get("commit"):
+            raise ValueError("源码或版本已变化，需要重新执行检查")
+        if fingerprint(read(self.path)) != result["task_id"]:
+            raise ValueError("任务已变更，需要重新制定计划")
+
+    def status(self):
+        if not (self.folder / "plan.md").exists():
+            return "待计划", self.path
+        result = next(history(self.base), None)
+        if not result or result["task_id"] != self.key:
+            return "待执行", self.folder / "plan.md"
+        out = self.base / result["id"]
+        if result["status"] != "PASS":
+            return "待修复 " + result["status"], out / "report.md"
+        try:
+            self.current(result)
+        except ValueError as exc:
+            return str(exc), out / "report.md"
+        if not (out / "review.json").exists():
+            return "待审查", out / "report.md"
+        review = read(out / "review.json")
+        if review["verdict"] != "approve":
+            return "审查要求修改", out / "review.json"
+        if review["binding"] != fingerprint(result):
+            return "审查依据已变化", out / "review.json"
+        if (out / "acceptance.json").exists():
+            return "已验收", out / "acceptance.json"
+        return "待验收", out / "review.json"
+
+    def _save_review_checkpoint(self, result, verdict, changed):
+        save(self.folder / "last-review.json", dict(
+            run_id=result["id"],
+            verdict=verdict,
+            files=result.get("files", {}),
+            changed=list(changed),
+            at=now(),
+        ))
+        snap_dir = self.folder / "last-review-files"
+        if verdict == "changes":
+            diffing.replace_snapshot_dir(self.repo, result.get("files", {}), snap_dir)
+        elif snap_dir.exists() and not diffing._is_link(snap_dir):
+            shutil.rmtree(snap_dir)
+
+    def review(self, verdict=None, note=None, reviewer="self", *, provider=None):
+        if verdict and provider is not None:
+            raise ValueError("自动独立审查不能与手动 --verdict 同用")
+        result, out = self.latest()
+        baseline = read(self.folder / "baseline.json")
+        diff_info = diffing.capture_diff(
+            self.repo,
+            self.task,
+            baseline_dir=self.folder / "baseline-files",
+            baseline_files=baseline["files"],
+            current_files=result.get("files", {}),
+            existing_patch=out / "change.patch",
+            baseline_commit=baseline.get("commit"),
+        )
+        changed = diff_info["changed"]
+        patch_text = diff_info["diff"] or None
+        incomplete_reason = diff_info["incomplete_reason"]
+        diff_link = None
+        if patch_text:
+            if diff_info["source"] == "change.patch":
+                diff_link = "[变更差异](change.patch)"
+            else:
+                (out / "review.patch").write_text(patch_text, encoding="utf8")
+                diff_link = "[变更差异](review.patch)"
+        prev_run_id = None
+        inc_changed = []
+        inc_patch = None
+        inc_link = None
+        last_review_path = self.folder / "last-review.json"
+        if last_review_path.is_file():
+            try:
+                last_review = read(last_review_path)
+            except (OSError, ValueError):
+                last_review = None
+            if (isinstance(last_review, dict)
+                    and last_review.get("verdict") == "changes"
+                    and last_review.get("run_id") != result["id"]
+                    and isinstance(last_review.get("files"), dict)):
+                inc_info = diffing.capture_incremental_diff(
+                    self.repo,
+                    self.folder / "last-review-files",
+                    last_review["files"],
+                    result.get("files", {}),
+                )
+                prev_run_id = last_review.get("run_id")
+                inc_changed = inc_info["changed"]
+                if inc_info["diff"]:
+                    inc_patch = inc_info["diff"]
+                    (out / "incremental.patch").write_text(inc_patch, encoding="utf8")
+                    inc_link = "[本轮修复增量差异](incremental.patch)"
+        readonly = self.task.get("readonly_files", ())
+        if patch_text:
+            guard_report = guard.scan_diff(patch_text, protected_files=readonly)
+        else:
+            path_blocks = guard.scan_paths(changed, readonly)
+            tags = sorted({item["tag"] for item in path_blocks})
+            guard_report = {
+                "blocking": path_blocks,
+                "warnings": [],
+                "tags": tags,
+                "summary": f"阻断 {len(path_blocks)} 项（{', '.join(tags)}）" if path_blocks else "未发现阻断项或风险信号",
+            }
+        guard_md = guard.format_markdown(guard_report)
+        ctx = context.assemble_context(
+            self.repo,
+            self.task,
+            result.get("files", {}),
+            role="reviewer",
+            changed_files=inc_changed or changed,
+            base_dir=self.base,
+            plan_dir=self.folder,
+        )
+        ctx_md = context.format_context_markdown(ctx)
+        effective = route(self.task, changed_files=changed, guard_report=guard_report)
+        base_route = baseline.get("route") or {}
+        if base_route.get("provider") == "external" and effective["tier"] != "STRICT":
+            effective_route = base_route
+        else:
+            effective_route = effective
+        route_reasons = effective_route.get("reasons") or []
+        tier_line = f"审查分级 {effective_route['tier']}" + (
+            f"（{'；'.join(str(r) for r in route_reasons)}）" if route_reasons else ""
+        )
+        acc_summary = result.get("acceptance")
+        if acc_summary is None and self.task.get("acceptance"):
+            acc_summary = acceptance.evaluate_acceptance(self.task, result, out)
+        acc_md = acceptance.format_acceptance_markdown(acc_summary)
+        contracts_summary = result.get("contracts")
+        if contracts_summary is None:
+            contracts_summary = acceptance.evaluate_contracts(self.repo, self.task, result, out)
+        contracts_md = acceptance.format_contracts_markdown(contracts_summary)
+        guide = out / "review.md"
+        parts = ["# 审查工作单", self.task["requirement"], f"运行 {result['id']} · {result['status']}",
+                 tier_line, "[测试报告](report.md)", f"[计划](../plans/{self.key}/plan.md)"]
+        if inc_link:
+            parts.append(inc_link)
+        if diff_link:
+            parts.append(diff_link)
+        if incomplete_reason:
+            parts.append(f"> 审查证据不足（INCOMPLETE）：{incomplete_reason}")
+        if acc_md:
+            parts.append(acc_md.rstrip("\n"))
+        if contracts_md:
+            parts.append(contracts_md.rstrip("\n"))
+        if prev_run_id and inc_changed:
+            parts.extend([f"本轮修复受影响文件（对照上次审查 {prev_run_id}）", *inc_changed])
+        parts.extend(["对照计划起点发生变化的文件" if changed else "未发现输入文件变化", *changed])
+        if guard_md:
+            parts.append(guard_md.rstrip("\n"))
+        if ctx_md:
+            parts.append(ctx_md.rstrip("\n"))
+        principles = _read_principles(self.repo)
+        review_principles = _summarize_principles(principles) if principles else None
+        if review_principles:
+            parts.append("## 产品守则核对\n\n来源：`产品守则.md`\n\n" + review_principles)
+        for lens, marker in (("verification-gap", "## Sequence"), ("edge-case-hunter", "**Inputs:")):
+            if lens == "edge-case-hunter" and effective_route["tier"] == "LIGHT":
+                continue
+            raw_lens = (ASSETS / (lens + ".md")).read_text(encoding="utf8")
+            parts.append(raw_lens.split(marker, 1)[0].strip() + f"\n\n（完整审查指南见内置资产 `harness/assets/{lens}.md`）")
+        guide.write_text("\n\n".join(parts), encoding="utf8")
+        if provider is not None:
+            if result["status"] != "PASS":
+                raise ValueError("未通过的运行不能自动审查")
+            self.current(result)
+            if (out / "acceptance.json").exists():
+                raise ValueError("验收已归档，请重新 run")
+            if incomplete_reason:
+                raise ValueError("审查证据不足（INCOMPLETE）：" + incomplete_reason)
+            if guard_report["blocking"]:
+                details = []
+                for item in guard_report["blocking"]:
+                    loc = f"{item['path']}:{item['line']}" if item.get("line") else item["path"]
+                    oid = f" ({item['opaque_id']})" if item.get("opaque_id") else ""
+                    details.append(f"[{item['tag']}] {loc}{oid}: {item['detail']}")
+                block_note = guard_report["summary"] + ("；" + "; ".join(details) if details else "")
+                save(out / "review.json", dict(
+                    verdict="changes", note=block_note, reviewer="guard",
+                    at=now(), run_id=result["id"], binding=fingerprint(result),
+                ))
+                self._save_review_checkpoint(result, "changes", changed)
+                return guide
+            ledger = ReviewLedger(
+                self.folder,
+                resume=self.folder if (self.folder / "reviews.json").is_file() else None,
+            )
+            common = (
+                "Review this run independently as an external-agent referee. Block concrete requirement failures, "
+                "regressions, missing regression tests, security/honesty violations, and harmful side effects. "
+                "Ignore speculative, out-of-scope changes. No other reviewer's opinion is available. "
+                "Return only JSON, required fields: "
+                '{"gate":"REVIEW_VERDICT: blocking=0","note":"specific evidence in the language of the request"}. '
+                "If blocked, set blocking to the number of fixes and include a blockers array of that many "
+                "distinct strings, one concrete issue per string. "
+                "Do not repeat the example if blocked.\n"
+            )
+            prompts = {
+                "reviewer": (ASSETS / "verification-gap.md").read_text(encoding="utf8").split("## Sequence")[0],
+            }
+            if effective_route["tier"] != "LIGHT" or any(item.get("role") == "edge" for item in ledger.open.values()):
+                prompts["edge"] = (ASSETS / "edge-case-hunter.md").read_text(encoding="utf8").split("**Inputs:")[0]
+            log_path = out / "command.log"
+            log_tail = log_path.read_text(encoding="utf8", errors="replace")[-4000:] if log_path.is_file() else ""
+            test_summary = f"Status: {result['status']} | {result['detail']} | tests_ran={result.get('tests_ran')}"
+            if log_tail:
+                test_summary += "\n" + log_tail
+            context_parts = [
+                f"Requirement: {self.task['requirement']}",
+                f"Review tier: {effective_route['tier']}" + (f" ({'; '.join(str(r) for r in route_reasons)})" if route_reasons else ""),
+                f"Acceptance: {json.dumps(self.task.get('acceptance', []), ensure_ascii=False)}",
+                f"Changed files: {json.dumps(changed, ensure_ascii=False)}",
+                f"Test summary:\n{test_summary}",
+            ]
+            if acc_md:
+                context_parts.append(
+                    "Requirement acceptance matrix (ground truth; tests are evidence, requirements are the acceptance target; "
+                    "never treat UNVERIFIED or FAILED criteria as satisfied):\n" + acc_md.rstrip("\n")
+                )
+            if contracts_md:
+                context_parts.append(
+                    "Previously accepted business contracts regression check:\n" + contracts_md.rstrip("\n")
+                )
+            if inc_patch:
+                inc_excerpt = inc_patch[:10000] + ("\n...[incremental diff truncated]" if len(inc_patch) > 10000 else "")
+                context_parts.append(
+                    f"Repair round scope (focus review on these newly changed files and verify open ledger blockers): "
+                    f"{json.dumps(inc_changed, ensure_ascii=False)}\n"
+                    f"Incremental repair diff since last blocked review (run {prev_run_id}):\n{inc_excerpt}"
+                )
+            if patch_text:
+                cap = 4000 if inc_patch else 12000
+                excerpt = patch_text[:cap] + ("\n...[diff truncated]" if len(patch_text) > cap else "")
+                label = "Full baseline diff reference" if inc_patch else "Diff excerpt"
+                context_parts.append(f"{label}:\n{excerpt}")
+            if guard_md:
+                context_parts.append(guard_md.rstrip("\n"))
+            if ctx_md:
+                context_parts.append(ctx_md.rstrip("\n"))
+            excerpts = context.load_context_excerpts(
+                self.repo, ctx["selected"], max_total_chars=6000, max_per_file=1500
+            )
+            if excerpts:
+                excerpt_blocks = [f"--- {path} ---\n{body}" for path, body in excerpts.items()]
+                context_parts.append("Related source excerpts:\n" + "\n\n".join(excerpt_blocks))
+            if review_principles:
+                context_parts.append(f"Project principles (产品守则.md):\n{review_principles}")
+            context_body = "\n\n".join(context_parts)
+            decisions = {}
+            with ThreadPoolExecutor(max_workers=len(prompts)) as pool:
+                jobs = {
+                    role: pool.submit(
+                        provider,
+                        role,
+                        common + lens_text + ledger.prompt(role) + "\n" + context_body,
+                    )
+                    for role, lens_text in prompts.items()
+                }
+                for role, job in jobs.items():
+                    reply = job.result()
+                    if not isinstance(reply, dict):
+                        raise ValueError(f"{role} 必须返回 JSON 对象")
+                    save(out / f"referee-{role}.json", reply)
+                    count, _ = parse_verdict(reply.get("gate"))
+                    reply_note = reply.get("note")
+                    if not isinstance(reply_note, str) or not reply_note.strip():
+                        raise ValueError("审查缺少依据")
+                    decisions[role] = (count, reply)
+            current_texts = {
+                p: diffing._read_text_safe(self.repo, p) or ""
+                for p in result.get("files", {})
+            }
+            open_issues = ledger.record(
+                result["id"],
+                fingerprint(result.get("files", {})),
+                result["id"],
+                decisions,
+                current_texts,
+            )
+            final_verdict = "changes" if open_issues else "approve"
+            note_lines = []
+            for role, (count, data) in decisions.items():
+                detail = data["note"].strip()
+                if count:
+                    blockers = data.get("blockers")
+                    if isinstance(blockers, list) and blockers:
+                        joined = "; ".join(str(b).strip() for b in blockers if str(b).strip())
+                        if joined:
+                            detail = f"{detail} ({joined})"
+                    note_lines.append(f"[{role} blocking={count}] {detail}")
+                else:
+                    note_lines.append(f"{role}: {detail}")
+            if open_issues:
+                open_summary = "; ".join(
+                    f"{issue_id}: {item['reason']}" for issue_id, item in sorted(open_issues.items())
+                )
+                note_lines.append(f"未关闭阻塞 {len(open_issues)} 项（{open_summary}）")
+            provider_name = getattr(provider, "name", "provider")
+            save(out / "review.json", dict(
+                verdict=final_verdict,
+                note="\n".join(note_lines),
+                reviewer=f"independent-{provider_name}",
+                at=now(),
+                run_id=result["id"],
+                binding=fingerprint(result),
+            ))
+            self._save_review_checkpoint(result, final_verdict, changed)
+            return guide
+        if verdict:
+            if verdict not in {"approve", "changes"} or not note or not note.strip():
+                raise ValueError("需要审查结论和具体依据")
+            if verdict == "approve":
+                if result["status"] != "PASS":
+                    raise ValueError("未通过的运行不能批准")
+                self.current(result)
+                if incomplete_reason:
+                    raise ValueError("审查证据不足（INCOMPLETE）：" + incomplete_reason)
+            if (out / "acceptance.json").exists():
+                raise ValueError("验收已归档，请重新 run")
+            save(out / "review.json", dict(verdict=verdict, note=note, reviewer=reviewer,
+                                          at=now(), run_id=result["id"], binding=fingerprint(result)))
+            self._save_review_checkpoint(result, verdict, changed)
+        return guide
+
+    def accept(self):
+        result, out = self.latest()
+        if not (out / "review.json").exists():
+            raise ValueError("缺少本轮审查记录")
+        review = read(out / "review.json")
+        if (result["status"] != "PASS" or review["verdict"] != "approve"
+                or review["binding"] != fingerprint(result)):
+            raise ValueError("本轮测试或审查未通过")
+        acc = result.get("acceptance")
+        if isinstance(acc, dict) and acc.get("has_structured"):
+            if acc.get("structured_failed") or acc.get("structured_unverified"):
+                raise ValueError("需求验收条件未全部通过或缺少证据")
+        contracts = result.get("contracts")
+        if isinstance(contracts, dict) and contracts.get("failed"):
+            raise ValueError("本次改动破坏了已验收的历史业务契约")
+        self.current(result)
+        path = out / "acceptance.json"
+        if not path.exists():
+            accepted_at = now()
+            payload = dict(at=accepted_at, run_id=result["id"], task_id=self.key,
+                           commit=result.get("commit"), review=review, status="ACCEPTED")
+            if acc is not None:
+                payload["acceptance"] = acc
+            recorded = acceptance.record_contracts(self.repo, self.task, result, accepted_at)
+            if recorded:
+                payload["recorded_contracts"] = recorded
+            save(path, payload)
+        return path
+
+    def patch(self, patch, repair=False):
+        """显式应用开发者提供的 Git 补丁。先在选定源码副本试用，拒绝越界。"""
+        self.plan()
+        if read(self.folder / "baseline.json")["route"]["tier"] == "LIGHT":
+            raise ValueError("只读审查任务不能应用补丁")
+        previous = None
+        if repair:
+            result, out = self.latest()
+            rejected = (out / "review.json").exists() and read(out / "review.json")["verdict"] == "changes"
+            if result["status"] == "PASS" and not rejected:
+                raise ValueError("当前没有待修复失败或审查意见")
+            if result["source"] != "工作区快照":
+                raise ValueError("请先复现到工作区后再修复")
+            previous = result["id"]
+        data = patch.read_bytes()
+        with TemporaryDirectory(prefix="harness-patch-") as tmp:
+            work = Path(tmp) / "work"
+            before = {}
+            prepare(self.task, self.repo, None, work, before)
+            if repair and result.get("files") != before["files"]:
+                raise ValueError("失败后源码已改变，先复测")
+            def apply(folder, *args):
+                # A project can be nested inside a larger checkout. Git otherwise
+                # silently skips patch paths outside the parent repo's prefix.
+                env = dict(os.environ, GIT_CEILING_DIRECTORIES=str(folder.parent))
+                proc = subprocess.run(["git", "-c", "core.autocrlf=false", "apply", *args, "-"],
+                                      cwd=folder, input=data, env=env, capture_output=True, timeout=60)
+                if proc.returncode:
+                    raise ValueError(proc.stderr.decode("utf8", "replace"))
+                return proc.stdout
+            paths = apply(work, "--numstat", "-z").decode("utf8").split("\0")
+            entries = [item.split("\t", 2) for item in paths if item]
+            if not entries or any(len(item) != 3 or not item[2] for item in entries):
+                raise ValueError("需要普通文件补丁，暂不支持重命名或复制")
+            names = {relative(item[2]).as_posix() for item in entries}
+            readonly = self.task.get("readonly_files", ())
+            path_blocks = guard.scan_paths(sorted(names), readonly)
+            diff_report = guard.scan_diff(data.decode("utf8", "replace"), protected_files=readonly)
+            if path_blocks or diff_report["blocking"]:
+                summary = diff_report["summary"] if diff_report["blocking"] else f"阻断 {len(path_blocks)} 项（PROTECTED）"
+                raise ValueError("补丁触发诚实门禁阻塞：" + summary)
+            apply(work)
+            if any(not (work / name).is_file() or (work / name).is_symlink() for name in names):
+                raise ValueError("补丁不能删除文件或改为链接")
+            selected = {f.relative_to(work).as_posix() for pattern in self.task["include"]
+                        for f in work.glob(pattern) if f.is_file()}
+            for name in names:
+                target = self.repo / name
+                if (name not in selected or not target.resolve().is_relative_to(self.repo)
+                        or {".git", ".harness", ".venv", "__pycache__"} & set(target.relative_to(self.repo).parts)
+                        or target.name == ".env" or target.name.startswith(".env.")):
+                    raise ValueError(f"文件不在可修改范围 {name}")
+            apply(self.repo, "--check")
+            apply(self.repo)
+        result, out = run(self.path, phase="repair" if repair else "implement")
+        (out / "change.patch").write_bytes(data)
+        save(out / "change.json", dict(previous=previous, paths=sorted(names)))
+        return result, out
+
+    def watch(self, count, interval):
+        if count < 0 or interval <= 0:
+            raise ValueError("count 必须非负，interval 必须为正数")
+        self.plan()
+        i = 0
+        while count == 0 or i < count:
+            if fingerprint(read(self.path)) != self.key:
+                raise ValueError("任务配置已变化，停止本轮巡检")
+            result, out = run(self.path, phase="watch")
+            from .monitor import update_monitor
+            update_monitor(self, result, out)
+            yield result, out
+            i += 1
+            if count == 0 or i < count:
+                sleep(interval)

@@ -1,0 +1,55 @@
+{
+  "project": "..",
+  "timeout": 360,
+  "requirement": "从指定提交验证 Developer Harness 并构建可安装的 wheel",
+  "include": [
+    "harness/*.py",
+    "harness/assets/*",
+    "tests/*.py",
+    "LICENSE",
+    "README.md",
+    "pyproject.toml"
+  ],
+  "required_files": [
+    "pyproject.toml",
+    "LICENSE",
+    "README.md",
+    "harness/__main__.py",
+    "harness/assets/ORIGINS.md",
+    "tests/test_modules.py",
+    "tests/test_release.py",
+    "tests/test_budget.py",
+    "tests/test_epic.py",
+    "tests/test_guard.py",
+    "tests/test_evidence.py",
+    "tests/test_doctor.py",
+    "tests/test_bootstrap.py",
+    "tests/test_routing.py",
+    "tests/test_hosts.py",
+    "tests/test_lifecycle_e2e.py",
+    "tests/test_diffing.py",
+    "tests/test_context.py",
+    "tests/test_metrics.py",
+    "tests/test_acceptance.py",
+    "harness/assets/SKILL.md"
+  ],
+  "require_count": true,
+  "command": [
+    "{python}",
+    "-m",
+    "unittest",
+    "discover",
+    "-s",
+    "tests",
+    "-v"
+  ],
+  "release": {
+    "build": [
+      "uv",
+      "build",
+      "--wheel",
+      "--quiet"
+    ],
+    "artifact": "dist/developer_harness-0.8.2-py3-none-any.whl"
+  }
+}

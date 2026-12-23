@@ -1,0 +1,10 @@
+{
+  "checks": [
+    {
+      "name": "Harness 回归",
+      "task": "self.json",
+      "cron": "0 9 * * mon-fri",
+      "timezone": "Asia/Shanghai"
+    }
+  ]
+}
