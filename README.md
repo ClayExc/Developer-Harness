@@ -7,9 +7,9 @@
 
 **中文** · [English](README_EN.md)
 
-**帮你替 AI 写的代码把关：新需求按条验实，老功能不被改坏，拿真实测试和运行证据说话。**
+**面向 AI 辅助研发的确定性验收引擎与持续回归门禁：将需求契约、代码差异、隔离测试与运行观测绑定为可复核证据链。**
 
-Developer Harness 是面向 AI 编程的**独立裁判、需求验收矩阵与活契约看门狗**（Python 3.12+ 纯标准库零核心依赖）。你可以继续使用熟悉的 AI 编程工具（Codex / Claude Code / Cursor / Antigravity 等），把需求验收条件、真实源码差异、隔离测试和运行观测关联成不可伪造的证据链，按需进入**开发验收、上线核验、持续巡检**三个独立阶段。
+Developer Harness 基于 Python 3.12+ 标准库实现（核心零第三方依赖），作为独立于编码 Agent 的验证与治理层，与 Codex、Claude Code、Cursor、Antigravity 等工具协同工作，覆盖**开发验收、发布核验、运行巡检**三个可独立启用的阶段。
 
 由 [ClayExc](https://github.com/ClayExc) 设计与维护。
 
@@ -17,9 +17,9 @@ Developer Harness 是面向 AI 编程的**独立裁判、需求验收矩阵与�
 
 ---
 
-## 10 秒看懂实际效果
+## 验收输出示例
 
-核心原则：**测试是证据，需求才是验收对象**。跑完 `harness run` 与 `harness review`，报告顶部直接回答“哪几条需求真过了、哪几条缺证据、历史已验收业务有没有被改坏”：
+核心约束：**测试作为证据，需求作为验收对象**。执行 `harness run` 与 `harness review` 后，报告基于隔离快照中的真实测试输出与文件指纹生成结构化验收矩阵，并自动校验历史已验收契约是否发生回归：
 
 ```markdown
 ## 需求验收矩阵
@@ -37,34 +37,41 @@ Developer Harness 是面向 AI 编程的**独立裁判、需求验收矩阵与�
 **已沉淀 2 项历史契约 — ✅ 保持有效 2 项 · ❌ 被破坏 0 项 · ⚠️ 未验证 0 项 · ⏭️ 本轮未覆盖 0 项**
 ```
 
-如果任何结构化验收条件绑定的测试未执行或被跳过，Harness 会直接阻断为 `INCOMPLETE`，不允许口头标绿；如果后续重构破坏了此前 `harness accept` 沉淀到 `.harness/contracts.json` 的历史业务契约，会当场点名拦截。
+- 任一结构化验收条件所绑定的测试未执行、被跳过或匹配歧义时，运行状态确定性收敛为 `INCOMPLETE`，阻断后续 `accept`。
+- 通过 `harness accept` 归档的结构化条件自动沉淀至 `.harness/contracts.json`，后续迭代破坏历史契约时在 `report.md` 与 `review.md` 中显式阻断。
 
 ---
 
-## 60 秒快速启动
+## 快速开始
 
-需要 **Python 3.12+** 和 **Git**。
+环境要求：**Python 3.12+**、**Git**。
 
-### 1. 安装（推荐从 [GitHub Releases](https://github.com/ClayExc/Developer-Harness/releases) 下载 wheel，或从源码安装）
+### 安装
+
+可从 [GitHub Releases](https://github.com/ClayExc/Developer-Harness/releases) 下载构建产物 `.whl`，或从源码安装：
 
 ~~~powershell
-# 源码安装（核心零外部依赖）
+# 核心安装（零第三方依赖）
 python -m pip install .
 
-# 或使用 uv tool 全局安装（含定时调度扩展）
+# 使用 uv tool 安装并启用定时调度可选扩展
 uv tool install ".[schedule]"
 uv tool update-shell
 
 harness --version
 ~~~
 
-### 2. 一条命令体验内置极简示例（[examples/minimal-demo](examples/minimal-demo/)）
+### 运行内置示例
+
+使用 [examples/minimal-demo](examples/minimal-demo/) 验证需求验收矩阵与隔离执行流程：
 
 ~~~powershell
 harness run examples/minimal-demo/task.json
 ~~~
 
-### 3. 在任意带 `tests/` 的 Python 项目中零配置起步
+### 零配置接入现有项目
+
+在任意包含 `tests/` 目录的 Python 仓库根目录执行（未安装时可用 `python -m harness` 替代）：
 
 ~~~powershell
 harness doctor
@@ -72,45 +79,45 @@ harness run
 harness review
 ~~~
 
-未安装时可在仓库根目录用 `python -m harness` 替代 `harness`。首次运行 `harness run` 会自动推断源码范围与测试命令并生成 `.harness/default-task.json`。
+首次执行 `harness run` 时自动推断源码范围与测试命令，并生成 `.harness/default-task.json`。
 
 ---
 
-## 三个阶段，按需进入
+## 三阶段架构与命令入口
 
-三个阶段彼此独立——日常开发只停在开发阶段即可，无需预先配置整套流水线，也优先复用项目已有的测试、CI 和发布脚本：
+三个阶段相互解耦，可按项目实际需要独立启用并复用现有测试与发布脚本：
 
-| 阶段 | 要回答的核心问题 | 常用命令 | 按需配置入口 |
+| 阶段 | 验证目标 | 主路径命令 | 渐进配置入口 |
 |---|---|---|---|
-| **开发阶段** | 改动符合项目约定吗？用户要的行为做对了吗？ | `harness doctor` → `harness run` → `harness review [--provider codex]` → `harness accept`（可选 `auto`） | 零配置直接用，或 `harness init tasks/dev.json` 固化契约 |
-| **上线阶段** | 这版能发吗？线上跑的是验过的那版吗？ | `harness preflight --ref HEAD` → `harness verify <run-dir> --assertions ... --samples 3`（可选 `epic` / `board`） | `harness init tasks/release.json --with-release` |
-| **巡检阶段** | 服务还在跑吗？关键业务有没有静默降级？ | `harness watch` / `harness schedule` → `harness alerts` → `harness investigate` → `harness repair` | `harness init tasks/ops.json --with-schedule` |
+| **开发阶段** | 源码隔离测试、差异门禁、需求验收与独立评审 | `harness doctor` → `harness run` → `harness review [--provider codex]` → `harness accept`（可选 `auto`） | 零配置运行，或 `harness init tasks/dev.json` 固化任务契约 |
+| **上线阶段** | Git 提交一致性、构建产物指纹与运行实例核验 | `harness preflight --ref HEAD` → `harness verify <run-dir> --assertions ... --samples 3`（可选 `epic` / `board`） | `harness init tasks/release.json --with-release` |
+| **巡检阶段** | 定时业务探活、告警收敛与只读多步故障取证 | `harness watch` / `harness schedule` → `harness alerts` → `harness investigate` → `harness repair` | `harness init tasks/ops.json --with-schedule` |
 
-### 一键接入 7 款主流 AI 编程工具
+### 多宿主 Skill 集成
 
-支持通过 SHA-256 台账安全安装/卸载全局或项目级 Skill（Antigravity、Codex、Claude Code、Cursor、Gemini CLI、OpenCode、Copilot），不覆盖用户自改文件（源文件见 [harness/assets/SKILL.md](harness/assets/SKILL.md)）：
+通过 SHA-256 文件台账支持 7 款 AI 编程宿主（Antigravity、Codex、Claude Code、Cursor、Gemini CLI、OpenCode、Copilot）的 Skill 安装、状态检查与无损卸载（保留用户本地修改；模板位于 [harness/assets/SKILL.md](harness/assets/SKILL.md)）：
 
 ~~~powershell
-harness setup --status                             # 只读查看本机检测到的 AI 宿主与安装状态
-harness setup --host all --scope project --pointer # 当前项目接入全部宿主并写入薄指针
-harness setup --host all --scope global            # 本机用户目录一次装齐全部宿主
-harness setup --uninstall --scope project          # 按台账干净卸载，保留用户改过的文件
+harness setup --status                             # 检查本机宿主检测与安装状态
+harness setup --host all --scope project --pointer # 项目级安装并生成薄规则指针
+harness setup --host all --scope global            # 用户目录全局安装
+harness setup --uninstall --scope project          # 按 SHA-256 台账安全卸载
 ~~~
 
 ---
 
-## 核心能力一览
+## 核心工程机制
 
-- **真实差异与诚实门禁**：无论改动来自补丁还是外部 Coding Agent 直接编辑工作区，`review` 自动重建统一差异（`review.patch`）与跨轮修复增量差异（`incremental.patch`），执行硬编码密钥、`readonly_files`、`RH-*` 风险信号扫描与三级风险路由（`LIGHT` / `STANDARD` / `STRICT`）；缺失基线内容时诚实停在 `INCOMPLETE`。
-- **需求验收矩阵与活契约防回归**：`acceptance` 支持绑定 `tests` / `assertions` / `files` 证据锚点；`accept` 通过的结构化需求自动沉淀至 `.harness/contracts.json`，后续迭代自动防回归。
-- **确定性上下文装配与双视角独立评审**：纯标准库 Python AST 解析直接依赖、受影响调用方与关联测试，按角色裁剪有界上下文；`review --provider codex|deepseek` 启用验证缺口 + 边界猎手双视角独立评审，并通过跨轮 `ReviewLedger` 台账要求给出当前文件逐字修复代码方可关闭阻塞。
-- **可选内置多 Agent 与任务树**：支持 `harness auto` / `resume`（DAG 并行、文件读写冲突检测、断点复用、Token/调用次数/超时预算管控与限流切换）及零外部依赖的 `harness epic` / `board` / `epic-resume` 依赖任务树。
-- **上线一致性核验与只读故障调查**：`preflight --ref HEAD` 在干净 Git 提交构建并计算产物 SHA-256；`verify` 支持通用声明式断言与多采样 Canary；`watch` / `schedule` / `alerts` 持续巡检并记录本地告警，`investigate` 提供 6 个受限只读工具多步取证并强制校验 `tool:N` 证据引用。
-- **跨运行使用统计**：`harness history [task] --stats` 与 `harness jobs --stats` 只读汇总通过率、拦截率、耗时、Guard 阻断与 Token 消耗。
+- **差异重建与静态安全门禁（`diffing.py` / `guard.py`）**：按 `change.patch` → 计划基线快照 `baseline-files/` → `Git HEAD` 优先级重建统一差异（`review.patch`），跨轮修复时额外生成相对上次打回快照的增量差异（`incremental.patch`）。对真实差异强制执行硬编码密钥、`readonly_files` 保护及 `RH-*` / `SECURITY` 静态扫描，并结合三级风险路由（`LIGHT` / `STANDARD` / `STRICT`）动态确定审查深度；基线证据缺失时收敛为 `INCOMPLETE`。
+- **需求验收矩阵与活契约（`acceptance.py`）**：将结构化 `acceptance` 条目硬绑定至 JUnit XML、`unittest -v` / `pytest -v` 执行结果、声明式业务断言与源码快照文件清单，区分 `PASS` / `FAILED` / `UNVERIFIED`；已验收条目持久化至 `.harness/contracts.json` 参与后续变更回归校验。
+- **静态 AST 上下文装配与跨轮评审收敛（`context.py` / `convergence.py`）**：使用标准库 Python AST 解析直接依赖、反向调用方与关联测试，结合项目规范与历史失败/阻塞记录按角色装配有界上下文。`review --provider codex|deepseek` 并发执行验证缺口与边界条件双视角独立审查，并通过持久化台账（`reviews.json`）校验原角色提交的当前文件逐字代码片段后方可关闭历史阻塞。
+- **内置多 Agent 编排与零依赖任务树（`agents.py` / `modules.py` / `tickets.py` / `epic.py`）**：支持 `harness auto` / `resume`（DAG 拓扑调度、文件读写冲突检测、代码与上下文指纹断点复用、跨调用 Token/次数/超时预算与显式限流切换）及纯标准库实现的 `harness epic` / `board` / `epic-resume` 依赖任务树。
+- **发布一致性核验与只读故障取证（`release.py` / `evidence.py` / `alerts.py` / `investigation.py`）**：`preflight --ref HEAD` 在隔离 Git 提交副本中测试并构建产物、记录 SHA-256 摘要；`verify` 核对实例环境、提交号、产物指纹及声明式多采样 Canary 断言；`watch` / `schedule` / `alerts` 维护本地 SQLite 告警状态机与 `harness.check.result` Webhook 投递；`investigate` 通过 6 个受限只读工具执行有界多步 JSON Tool Calling，强制防重复调用、输出截断与 `tool:N` 证据引用校验。
+- **跨运行指标统计（`metrics.py`）**：`harness history [task] --stats [--json]` 与 `harness jobs --stats [--json]` 只读汇总历史通过率、拦截率、耗时、Guard 阻断与 Token 消耗。
 
 ---
 
-## 在本仓库自检
+## 本地自检
 
 ~~~powershell
 harness plan tasks/self.json
@@ -118,17 +125,17 @@ harness run tasks/self.json
 harness review tasks/self.json
 ~~~
 
-自检全部使用临时项目与本机回环 HTTP 服务，无需模型密钥或外网。
+自检套件全部运行在临时源码副本与本机回环 HTTP 服务中，不依赖外部模型密钥或网络连接。
 
 ---
 
-## 安全与边界
+## 安全边界
 
-- **非侵入与可逆**：绝不自动执行 `git commit`、`git push`、发布上线或外发源码/日志。
-- **信任边界**：源码副本用于隔离文件改动，但任务命令仍以当前账户权限运行；请仅运行你信任的配置、项目与补丁，切勿将密钥或隐私数据写入任务配置。安全漏洞请通过 [SECURITY.md](SECURITY.md) 私密渠道反馈。
+- **非侵入约束**：绝不自动执行 `git commit`、`git push`、远端发布或向未配置端点外发源码与日志；子进程环境变量默认剥离 `DEEPSEEK_API_KEY` 与 `HARNESS_WEBHOOK_URL`。
+- **执行信任边界**：源码副本用于隔离工作区文件变更，任务命令仍以当前操作系统账户权限执行；仅运行受信任的仓库、任务配置与补丁，禁止在任务清单中写入凭据。安全漏洞披露流程见 [SECURITY.md](SECURITY.md)。
 
-## 许可与致谢
+## 许可与声明
 
 - Developer Harness 原创代码采用 [MIT License](LICENSE) 开源。
-- 少量改写自开源项目的组件保留各自的版权与许可声明，详见 [harness/assets/ORIGINS.md](harness/assets/ORIGINS.md)（含 [gstack MIT](harness/assets/gstack.LICENSE) 与 [HolmesGPT Apache-2.0](harness/assets/holmesgpt.LICENSE)）。
-- 参与贡献请见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+- 少量改写自第三方开源项目的组件保留各自的版权与许可协议，详见 [harness/assets/ORIGINS.md](harness/assets/ORIGINS.md)（[gstack MIT](harness/assets/gstack.LICENSE)、[HolmesGPT Apache-2.0](harness/assets/holmesgpt.LICENSE)）。
+- 贡献规范见 [CONTRIBUTING.md](CONTRIBUTING.md)。

@@ -7,17 +7,17 @@
 
 [中文](README.md) · **English**
 
-**Verify AI-written changes with real evidence: every new requirement checked, previously accepted behavior kept intact.**
+**A deterministic verification engine and living-contract gate for AI-assisted development—binding requirement criteria, code diffs, isolated test runs, and runtime observations into auditable evidence.**
 
-**Developer Harness** is a zero-dependency (Python 3.12+ stdlib) **independent referee, requirement acceptance matrix, and living business contract watchdog** for AI-assisted development. Keep coding with your preferred AI coding agent (Codex, Claude Code, Cursor, Antigravity, etc.); Developer Harness binds requirement criteria, real diffs, isolated test runs, and runtime checks into verifiable evidence across three independent stages: **Development**, **Release**, and **Ops**.
+Built on the Python 3.12+ standard library (zero mandatory third-party dependencies), **Developer Harness** operates as an independent verification and governance layer alongside Codex, Claude Code, Cursor, Antigravity, and other AI coding tools across three decoupled stages: **Development**, **Release**, and **Ops**.
 
 Maintained by [ClayExc](https://github.com/ClayExc).
 
 ---
 
-## Core Philosophy: Tests Are Evidence, Requirements Are the Acceptance Target
+## Verification Output Model
 
-Instead of stopping at "exit code 0", every run produces a deterministic **Requirement Acceptance Matrix** and checks previously accepted **Living Business Contracts** (`.harness/contracts.json`):
+Core invariant: **tests provide evidence; requirements are the acceptance target**. Every `harness run` and `harness review` evaluates structured acceptance criteria against isolated test output and checks previously accepted contracts in `.harness/contracts.json`:
 
 ```markdown
 ## 需求验收矩阵
@@ -31,30 +31,30 @@ Instead of stopping at "exit code 0", every run produces a deterministic **Requi
 | AC-3 | Reject negative discounts with ValueError | ✅ 通过 | `test_negative_discount_rejected` |
 ```
 
-- Missing or skipped bound tests **automatically fail as `INCOMPLETE`**—no LLM can verbally mark an unverified requirement green.
-- Breaking a previously accepted contract in a later refactor is explicitly called out in both `report.md` and `review.md`.
+- Any structured criterion whose bound test did not run, was skipped, or matched ambiguously deterministically resolves to `INCOMPLETE` and blocks `accept`.
+- Accepted structured criteria persist to `.harness/contracts.json` and trigger explicit regression gates in `report.md` and `review.md` if violated by subsequent changes.
 
 ---
 
-## 60-Second Quickstart
+## Quickstart
 
 Requires **Python 3.12+** and **Git**.
 
 ```bash
-# Install from source (zero core third-party dependencies)
+# Install core package (stdlib-only)
 python -m pip install .
 harness --version
 
-# Run the built-in 3-file demo
+# Run the built-in minimal demo
 harness run examples/minimal-demo/task.json
 
-# Or start zero-config in any Python project with a tests/ directory
+# Zero-config verification in any Python repository with tests/
 harness doctor
 harness run
 harness review
 ```
 
-Install the Developer Harness Skill across up to 7 AI coding hosts (Antigravity, Codex, Claude Code, Cursor, Gemini CLI, OpenCode, Copilot) with SHA-256 ledger tracking and clean uninstall:
+Install the Skill across up to 7 AI coding hosts (Antigravity, Codex, Claude Code, Cursor, Gemini CLI, OpenCode, Copilot) with SHA-256 ledger tracking and safe uninstall:
 
 ```bash
 harness setup --status
@@ -63,29 +63,29 @@ harness setup --host all --scope project --pointer
 
 ---
 
-## Three Independent Stages
+## Three Decoupled Stages
 
-| Stage | Core Question | Commands |
+| Stage | Verification Target | Primary Commands |
 |---|---|---|
-| **Development** | Does the change satisfy every requirement without regressions or secret leaks? | `harness doctor` → `harness run` → `harness review [--provider codex\|deepseek]` → `harness accept` (optional `auto` / `epic`) |
-| **Release** | Is this commit buildable, and is the live instance running the verified artifact? | `harness preflight --ref HEAD` → `harness verify <run-dir> --assertions rules.json --samples 3` |
-| **Ops** | Is the running service silently degrading? | `harness watch` / `harness schedule` → `harness alerts` → `harness investigate <run-dir>` → `harness repair` |
+| **Development** | Isolated snapshot tests, diff guardrails, requirement acceptance, dual review | `harness doctor` → `harness run` → `harness review [--provider codex\|deepseek]` → `harness accept` (optional `auto` / `epic`) |
+| **Release** | Git commit integrity, SHA-256 artifact digests, live instance & Canary assertions | `harness preflight --ref HEAD` → `harness verify <run-dir> --assertions rules.json --samples 3` |
+| **Ops** | Scheduled health checks, SQLite alert state machine, bounded read-only forensics | `harness watch` / `harness schedule` → `harness alerts` → `harness investigate <run-dir>` → `harness repair` |
 
 ---
 
-## Key Engineering Highlights
+## Architecture & Engineering Mechanisms
 
-- **Real-Diff Referee & Guardrails**: Automatically reconstructs unified diffs (`review.patch`) and cross-round repair incremental diffs (`incremental.patch`), scanning for hardcoded secrets, `readonly_files` tampering, and honesty/security signals (`RH-*`, `SECURITY`) with 3-tier risk routing (`LIGHT` / `STANDARD` / `STRICT`).
-- **Deterministic AST Context Assembly**: Pure-stdlib Python AST graph resolves direct dependencies, affected callers, related tests, project constraints, and recent failure/blocker history per role.
-- **Cross-Round Blocker Convergence (`ReviewLedger`)**: Dual independent reviewers (verification-gap + edge-case-hunter) require verbatim code snippets from the current version to close prior blockers.
-- **Commit-to-Canary Release Verification**: Builds from clean Git commits with SHA-256 artifact digests and verifies live endpoints using declarative assertions and multi-sample Canary checks.
-- **Bounded Read-Only Forensics (`investigate`)**: Multi-step JSON tool calling over 6 read-only tools with duplicate-call blocking, output truncation, and mandatory `tool:N` evidence citations.
+- **Diff Reconstruction & Static Guardrails (`diffing.py`, `guard.py`)**: Reconstructs verified unified diffs (`review.patch`) and cross-round repair incremental diffs (`incremental.patch`), enforces secret/credential blocking, `readonly_files` protection, `RH-*` / `SECURITY` static rules, and 3-tier risk routing (`LIGHT` / `STANDARD` / `STRICT`).
+- **Deterministic AST Context & Cross-Round Convergence (`context.py`, `convergence.py`)**: Uses stdlib Python AST analysis to resolve direct imports, reverse callers, related tests, project constraints, and prior failure/blocker history per role. Dual independent reviewers require verbatim snippets from the current source files to close prior blockers in `reviews.json`.
+- **Optional Multi-Agent DAG & Stdlib Ticket Engine (`agents.py`, `modules.py`, `tickets.py`, `epic.py`)**: Supports DAG-scheduled parallel module edits with read/write conflict detection, fingerprint-verified resume, shared call/token/timeout budgets, and a zero-dependency in-process ticket tree (`epic` / `board`).
+- **Release Verification & Bounded Forensics (`release.py`, `evidence.py`, `alerts.py`, `investigation.py`)**: Verifies clean Git commit builds, artifact SHA-256 digests, declarative multi-sample Canary assertions, local SQLite alert deduplication (`harness.check.result`), and 6-tool read-only JSON tool calling with duplicate-call guards, output truncation, and `tool:N` citation enforcement.
+- **Cross-Run Metrics (`metrics.py`)**: `harness history --stats` and `harness jobs --stats` summarize pass/interception rates, latency, guard blocks, and token usage.
 
 ---
 
-## Safety, Documentation & License
+## Security, Documentation & License
 
-- **Non-intrusive**: Never auto-runs `git commit`, `git push`, or remote deployments; strips provider API keys and webhook URLs from child processes.
-- **Full Documentation (Chinese source of truth)**: [Usage Manual](docs/使用手册.md) · [Multi-Agent Workflow](docs/多Agent工作流.md) · [Release Verification](docs/发布核验.md) · [Cross-Repo & Alerts](docs/跨仓库与告警.md) · [Product Principles](产品守则.md)
+- **Non-Intrusive Boundary**: Never auto-runs `git commit`, `git push`, or remote deployments; strips `DEEPSEEK_API_KEY` and `HARNESS_WEBHOOK_URL` from subprocess environments.
+- **Documentation (Chinese primary reference)**: [Usage Manual](docs/使用手册.md) · [Multi-Agent Workflow](docs/多Agent工作流.md) · [Release Verification](docs/发布核验.md) · [Cross-Repo & Alerts](docs/跨仓库与告警.md) · [Product Principles](产品守则.md)
 - **Security & Contributing**: [SECURITY.md](SECURITY.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [CHANGELOG.md](CHANGELOG.md)
 - **License**: Original code is licensed under the [MIT License](LICENSE). Third-party adapted components retain their respective licenses in [harness/assets/ORIGINS.md](harness/assets/ORIGINS.md).
