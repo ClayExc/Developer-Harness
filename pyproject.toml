@@ -1,24 +1,47 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "developer-harness"
-version = "0.8.2"
-description = "Verify AI-assisted changes against project requirements, regression tests and runtime evidence"
+version = "1.0.0"
+description = "Independent referee, requirement acceptance matrix, and living contract watchdog for AI-assisted development"
 authors = [{name = "ClayExc"}]
 readme = "README.md"
-license = {file = "LICENSE"}
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.12"
 dependencies = []
+keywords = [
+    "ai-coding",
+    "agent",
+    "multi-agent",
+    "code-review",
+    "testing",
+    "verification",
+    "developer-tools",
+]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Software Development :: Quality Assurance",
+    "Topic :: Software Development :: Testing",
+]
 
 [project.urls]
 Homepage = "https://github.com/ClayExc/Developer-Harness"
 Repository = "https://github.com/ClayExc/Developer-Harness"
+Issues = "https://github.com/ClayExc/Developer-Harness/issues"
+Changelog = "https://github.com/ClayExc/Developer-Harness/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 schedule = ["APScheduler>=3.11,<4", "tzdata"]
-epic = ["pyyaml>=6.0.2,<7"]
+epic = []
 
 [project.scripts]
 harness = "harness.__main__:main"

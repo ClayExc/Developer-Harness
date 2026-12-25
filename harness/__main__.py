@@ -6,6 +6,7 @@ from pathlib import Path
 import sys
 import subprocess
 
+from . import __version__
 from .runner import checked, history, read, run
 from .workflow import Workflow
 
@@ -84,6 +85,7 @@ def main():
         epilog=HELP_EPILOG,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
+    parser.add_argument("-V", "--version", action="version", version=f"developer-harness {__version__}")
     commands = parser.add_subparsers(dest="action", required=True)
     doctor_cmd = commands.add_parser("doctor", help="检查本机环境与任务清单就绪度")
     doctor_cmd.add_argument("--task", type=Path, help="同时检查指定任务清单的就绪状态")

@@ -19,9 +19,16 @@ jobs:
       - uses: astral-sh/setup-uv@v6
       - name: Build and install wheel
         run: |
-          python -m pip wheel ".[schedule,epic]" -w dist
-          python -m pip install --no-index --find-links dist "developer-harness[schedule,epic]"
-      - name: Run isolated checks
+          python -m pip wheel ".[schedule]" -w dist
+          python -m pip install --no-index --find-links dist "developer-harness[schedule]"
+      - name: Verify CLI and minimal demo
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          harness --version
+          harness doctor --json
+          harness run examples/minimal-demo/task.json
+      - name: Run isolated self-checks
         env:
           PYTHONUTF8: "1"
         run: |

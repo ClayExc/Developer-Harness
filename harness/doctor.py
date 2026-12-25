@@ -20,7 +20,7 @@ CLI_GROUPS: dict[str, tuple[str, ...]] = {
     "agents": ("codex", "claude"), "testing": ("pytest",),
 }
 OPTIONAL_EXTRAS: dict[str, tuple[str, ...]] = {
-    "schedule": ("apscheduler", "tzdata"), "epic": ("yaml",),
+    "schedule": ("apscheduler", "tzdata"), "epic": (),
 }
 HARNESS_ENV_HINTS: tuple[tuple[str, str], ...] = (
     ("ANTIGRAVITY_CLI", "antigravity"), ("ANTIGRAVITY_VERSION", "antigravity"),

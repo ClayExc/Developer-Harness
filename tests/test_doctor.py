@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
@@ -94,7 +95,7 @@ class DoctorEnvironmentTests(unittest.TestCase):
         self.assertIn("Python 3.12+", joined)
         self.assertIn("git", joined)
         self.assertIn("DEEPSEEK_API_KEY", joined)
-        self.assertIn('pip install ".[schedule,epic]"', joined)
+        self.assertIn('pip install ".[schedule]"', joined)
 
     def test_root_hint_detection(self):
         (self.cwd / ".codex").mkdir()
@@ -330,6 +331,17 @@ class DoctorTaskReadinessTests(unittest.TestCase):
             self.assertIsNone(r_amb["task"])
             self.assertIsNone(r_amb["maturity"])
             self.assertTrue(any("检测到多个任务清单" in s for s in r_amb["next_steps"]))
+
+    def test_cli_version_flag(self):
+        from harness import __version__
+        repo_root = Path(__file__).resolve().parent.parent
+        for flag in ("--version", "-V"):
+            proc = subprocess.run(
+                [sys.executable, "-m", "harness", flag],
+                cwd=repo_root, capture_output=True, text=True, encoding="utf8",
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(proc.stdout.strip(), f"developer-harness {__version__}")
 
 
 if __name__ == "__main__":

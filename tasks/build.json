@@ -50,6 +50,6 @@
       "--wheel",
       "--quiet"
     ],
-    "artifact": "dist/developer_harness-0.8.2-py3-none-any.whl"
+    "artifact": "dist/developer_harness-1.0.0-py3-none-any.whl"
   }
 }

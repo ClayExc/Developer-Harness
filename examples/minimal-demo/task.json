@@ -1,0 +1,42 @@
+{
+  "project": ".",
+  "requirement": "计算订单固定折扣：正常扣减、最低归零，且拒绝负数折扣",
+  "include": [
+    "calculator.py",
+    "test_calculator.py"
+  ],
+  "require_count": true,
+  "acceptance": [
+    {
+      "id": "AC-1",
+      "title": "正常金额扣减固定折扣",
+      "tests": [
+        "test_calculator.DiscountTests.test_standard_discount"
+      ],
+      "files": [
+        "calculator.py"
+      ]
+    },
+    {
+      "id": "AC-2",
+      "title": "折扣超过总额时结果最低归零",
+      "tests": [
+        "test_calculator.DiscountTests.test_discount_clamps_at_zero"
+      ]
+    },
+    {
+      "id": "AC-3",
+      "title": "传入负数折扣时抛出 ValueError",
+      "tests": [
+        "test_calculator.DiscountTests.test_negative_discount_rejected"
+      ]
+    }
+  ],
+  "command": [
+    "{python}",
+    "-m",
+    "unittest",
+    "-v",
+    "test_calculator.py"
+  ]
+}
