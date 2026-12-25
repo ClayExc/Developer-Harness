@@ -36,6 +36,7 @@
     "tests/test_context.py",
     "tests/test_metrics.py",
     "tests/test_acceptance.py",
+    "tests/test_v101_features.py",
     "harness/assets/SKILL.md",
     "harness/assets/plan-template.md",
     "产品守则.md",
@@ -81,6 +82,15 @@
       "tests": [
         "test_developer_harness_guard_change_discovers_callers_and_tests",
         "test_cli_history_and_jobs_stats_json"
+      ]
+    },
+    {
+      "id": "AC-5",
+      "title": "大 Diff 分块诚实门禁、跨语言上下文发现、改动扫描与 GitHub Summary 可用",
+      "tests": [
+        "test_review_chunks_medium_diff_and_blocks_excessive_unreviewed_code",
+        "test_ts_go_rust_code_graph_and_related_tests",
+        "test_run_changes_detects_callers_and_writes_github_summary"
       ]
     }
   ],

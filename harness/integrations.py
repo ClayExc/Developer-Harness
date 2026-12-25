@@ -37,15 +37,21 @@ def response(status, detail, duration):
                                 error=detail if kind == CheckStatus.ERROR else None))
 
 
-# Adds unittest, quiet pytest, and tracks skipped unittest cases.
+# Adds unittest, quiet pytest, Go, Rust, Node test runner, and tracks skipped unittest cases.
 def tests_ran(tail):
     lines = tail.splitlines()
+    go_executed = sum(1 for line in lines if re.match(r"^\s*--- (?:PASS|FAIL):\s+", line))
+    node_pass = re.search(r"^[ℹ#]\s+pass\s+(\d+)\b", tail, re.M)
+    node_fail = re.search(r"^[ℹ#]\s+fail\s+(\d+)\b", tail, re.M)
     for line in reversed(lines):
         line = line.strip()
         if re.match(r"^(No tests found|No test files found|no tests ran\b)", line):
             return 0
         if re.match(r"^(Tests:\s+.*\d+ total|Tests\s+\d+ .*\(\d+\)$)", line):
             return sum(int(n) for n in re.findall(r"(\d+) (?:passed|failed)\b", line))
+        rust_match = re.match(r"^test result:\s+(?:ok|FAILED)\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;", line)
+        if rust_match:
+            return int(rust_match[1]) + int(rust_match[2])
         if re.match(r"^(?:=+ )?(?:no tests ran|\d+ \w+).* in [\d.]+s(?: \([^)]*\))?(?: =+)?$", line):
             return sum(int(n) for n in re.findall(r"(\d+) (?:passed|failed|errors?|xfailed|xpassed)\b", line))
         if re.match(r"^\d+ examples?, \d+ failures?", line):
@@ -55,6 +61,10 @@ def tests_ran(tail):
         if match:
             skipped = re.search(r"^OK \(skipped=(\d+)", tail, re.M)
             return int(match[1]) - (int(skipped[1]) if skipped else 0)
+    if node_pass or node_fail:
+        return (int(node_pass[1]) if node_pass else 0) + (int(node_fail[1]) if node_fail else 0)
+    if go_executed:
+        return go_executed
     return None
 
 

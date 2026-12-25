@@ -3,19 +3,188 @@ from __future__ import annotations
 
 import difflib
 from pathlib import Path
+import re
 import shutil
 import subprocess
 from tempfile import TemporaryDirectory
+from typing import Sequence
 
 from . import guard
 from .evidence import Incomplete
 from .source import git, prepare, relative
 
 MAX_SNAPSHOT_BYTES = 512 * 1024
+DEFAULT_REVIEW_DIFF_CHARS = 12000
+MAX_REVIEW_DIFF_CHUNKS = 3
 INCOMPLETE_NO_BASELINE = (
     "检测到文件变化但缺少可用的基线文件内容，无法生成可核验的代码差异"
     "（请重新 plan 或在 Git 仓库中运行）"
 )
+_LOW_PRIORITY_NAMES = frozenset({
+    "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "uv.lock",
+    "poetry.lock", "cargo.lock", "go.sum", "composer.lock", "gemfile.lock",
+})
+_LOW_PRIORITY_EXTS = frozenset({".md", ".mdx", ".markdown", ".txt", ".rst", ".adoc", ".map", ".svg", ".lock"})
+_TEST_FILE_RE = re.compile(
+    r"(?:^|/)(?:tests?|__tests__)/|(?:^|/)test_[^/]+\.py$|_test\.[^/.]+$|\.(?:test|spec)\.[^/.]+$",
+    re.IGNORECASE,
+)
+
+
+def is_low_priority_diff_file(path: str) -> bool:
+    norm = str(path).strip().replace("\\", "/")
+    p = Path(norm)
+    name = p.name.lower()
+    return (
+        name in _LOW_PRIORITY_NAMES
+        or name.endswith(".min.js")
+        or name.endswith(".min.css")
+        or p.suffix.lower() in _LOW_PRIORITY_EXTS
+    )
+
+
+def _is_test_diff_file(path: str) -> bool:
+    return bool(_TEST_FILE_RE.search(str(path).strip().replace("\\", "/")))
+
+
+def split_diff_by_file(diff_text: str) -> list[tuple[str, str]]:
+    """将 unified diff 按文件拆分为 (规范路径, 原始块文本) 列表，保持顺序与原始 hunk 完整。"""
+    if not diff_text:
+        return []
+    lines = diff_text.splitlines(keepends=True)
+    blocks: list[list[str]] = []
+    current: list[str] = []
+    for line in lines:
+        if line.startswith("diff --git "):
+            if current:
+                blocks.append(current)
+            current = [line]
+        else:
+            current.append(line)
+    if current:
+        blocks.append(current)
+
+    sections: list[tuple[str, str]] = []
+    for idx, block in enumerate(blocks):
+        raw = "".join(block)
+        parsed = guard.parse_unified_diff(raw)
+        path = None
+        if parsed:
+            path = parsed[0].get("path") or parsed[0].get("old_path")
+        if not path and block[0].startswith("diff --git "):
+            parts = block[0].strip().split()
+            if len(parts) >= 4:
+                cand = parts[-1].strip('"')
+                path = cand[2:] if cand.startswith("b/") else cand
+        sections.append((path or f"<diff-chunk-{idx + 1}>", raw))
+    return sections
+
+
+def pack_diff_for_review(
+    diff_text: str,
+    *,
+    max_chars: int = DEFAULT_REVIEW_DIFF_CHARS,
+    guard_report: dict | None = None,
+    priority_files: Sequence[str] = (),
+    skip_files: set[str] | frozenset[str] | None = None,
+) -> dict:
+    """按文件风险优先级打包差异正文，绝不静默截断——显式记录已覆盖、部分截断与未纳入文件。"""
+    if not diff_text:
+        return {
+            "text": "",
+            "total_files": 0,
+            "included_files": [],
+            "truncated_files": [],
+            "omitted_files": [],
+            "omitted_code_files": [],
+            "is_partial": False,
+            "total_chars": 0,
+            "included_chars": 0,
+        }
+    sections = split_diff_by_file(diff_text)
+    skip = {str(p).strip().replace("\\", "/") for p in (skip_files or ())}
+    if skip:
+        sections = [(p, raw) for p, raw in sections if p not in skip]
+
+    guard_paths: set[str] = set()
+    if isinstance(guard_report, dict):
+        for bucket in ("blocking", "warnings"):
+            for item in guard_report.get(bucket) or ():
+                if isinstance(item, dict) and item.get("path"):
+                    guard_paths.add(str(item["path"]).strip().replace("\\", "/"))
+    prio_set = {str(p).strip().replace("\\", "/") for p in priority_files if p}
+
+    def rank(entry: tuple[str, str]) -> tuple[int, int, str]:
+        path, raw = entry
+        if path in guard_paths:
+            tier = 0
+        elif path in prio_set:
+            tier = 1
+        elif is_low_priority_diff_file(path):
+            tier = 4
+        elif _is_test_diff_file(path):
+            tier = 3
+        else:
+            tier = 2
+        return (tier, len(raw), path)
+
+    ranked = sorted(sections, key=rank)
+    budget = max(512, int(max_chars))
+    parts: list[str] = []
+    used = 0
+    included: list[str] = []
+    truncated: list[str] = []
+    omitted: list[str] = []
+
+    for path, raw in ranked:
+        if used + len(raw) <= budget:
+            parts.append(raw)
+            used += len(raw)
+            included.append(path)
+        elif not parts:
+            marker = f"\n...[file diff truncated: {path}]\n"
+            keep = max(256, budget - len(marker))
+            parts.append(raw[:keep] + marker)
+            used += len(parts[-1])
+            truncated.append(path)
+        else:
+            omitted.append(path)
+
+    omitted_code = [p for p in omitted if not is_low_priority_diff_file(p)]
+    packed = "".join(parts)
+    return {
+        "text": packed,
+        "total_files": len(ranked),
+        "included_files": included,
+        "truncated_files": truncated,
+        "omitted_files": omitted,
+        "omitted_code_files": omitted_code,
+        "is_partial": bool(truncated or omitted),
+        "total_chars": sum(len(raw) for _, raw in ranked),
+        "included_chars": len(packed),
+    }
+
+
+def format_diff_coverage_markdown(coverage: dict | None, *, unreviewed_code: Sequence[str] = ()) -> str:
+    """当差异超过单次评审窗口时输出透明覆盖率提示；全量覆盖时返回空字符串。"""
+    if not isinstance(coverage, dict) or not coverage.get("is_partial"):
+        return ""
+    lines = [
+        "## 差异覆盖率提示（PARTIAL_DIFF）",
+        "",
+        f"- 评审窗口纳入：{len(coverage.get('included_files') or [])} 个完整文件，"
+        f"{len(coverage.get('truncated_files') or [])} 个截断文件，"
+        f"{len(coverage.get('omitted_files') or [])} 个未纳入文件（总计 {coverage.get('total_files', 0)} 个文件，"
+        f"{coverage.get('included_chars', 0)}/{coverage.get('total_chars', 0)} 字符）",
+    ]
+    if coverage.get("truncated_files"):
+        lines.append("- 部分截断文件：" + "、".join(f"`{p}`" for p in coverage["truncated_files"]))
+    if coverage.get("omitted_files"):
+        lines.append("- 首轮未纳入文件：" + "、".join(f"`{p}`" for p in coverage["omitted_files"]))
+    if unreviewed_code:
+        lines.append("- 仍未完整复核的代码文件：" + "、".join(f"`{p}`" for p in unreviewed_code))
+    lines.append("- 诚实说明：超出单次窗口的变更不会静默忽略；自动审查将分块补审，仍有未覆盖代码文件时禁止自动批准。")
+    return "\n".join(lines) + "\n"
 
 
 def _is_link(path: Path) -> bool:
@@ -170,21 +339,42 @@ def _read_texts(root: Path, paths: list[str], present: dict[str, str]) -> dict[s
     return texts
 
 
-def _collect_git_head_diff(repo: Path, task: dict, current_files: dict[str, str], prefix: str = "") -> tuple[list[str], dict[str, str], dict[str, str]]:
+def _resolve_upstream_base(repo: Path) -> str | None:
     if not _has_git_commit(repo, "HEAD"):
+        return None
+    try:
+        upstream = git(repo, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}").strip()
+        if not upstream:
+            return None
+        base = git(repo, "merge-base", upstream, "HEAD").strip()
+        if base and _has_git_commit(repo, base):
+            return base
+    except (Incomplete, OSError, subprocess.SubprocessError):
+        return None
+    return None
+
+
+def _collect_git_ref_diff(
+    repo: Path,
+    task: dict,
+    current_files: dict[str, str],
+    ref: str = "HEAD",
+    prefix: str = "",
+) -> tuple[list[str], dict[str, str], dict[str, str]]:
+    if not _has_git_commit(repo, ref):
         return [], {}, {}
-    with TemporaryDirectory(prefix="harness-diff-head-") as tmp:
-        tmp_head, head_meta = Path(tmp) / "work", {}
+    with TemporaryDirectory(prefix="harness-diff-ref-") as tmp:
+        tmp_base, base_meta = Path(tmp) / "work", {}
         try:
-            prepare(task, repo, "HEAD", tmp_head, head_meta)
+            prepare(task, repo, ref, tmp_base, base_meta)
         except Incomplete:
-            if "commit" not in head_meta:
+            if "commit" not in base_meta:
                 return [], {}, {}
-        head_files = head_meta.get("files", {})
-        candidates = sorted(p for p in head_files.keys() | current_files.keys() if head_files.get(p) != current_files.get(p))
+        base_files = base_meta.get("files", {})
+        candidates = sorted(p for p in base_files.keys() | current_files.keys() if base_files.get(p) != current_files.get(p))
         changed, old_texts, new_texts = [], {}, {}
         for p in candidates:
-            old_t = _read_text_safe(tmp_head, p) if p in head_files else None
+            old_t = _read_text_safe(tmp_base, p) if p in base_files else None
             new_t = _read_text_safe(repo, p) if p in current_files else None
             old_t, new_t = _normalize_git_crlf(old_t, new_t)
             if old_t is not None and new_t is not None and old_t == new_t:
@@ -196,6 +386,35 @@ def _collect_git_head_diff(repo: Path, task: dict, current_files: dict[str, str]
             if new_t is not None:
                 new_texts[full_p] = new_t
         return changed, old_texts, new_texts
+
+
+def _collect_git_head_diff(repo: Path, task: dict, current_files: dict[str, str], prefix: str = "") -> tuple[list[str], dict[str, str], dict[str, str]]:
+    return _collect_git_ref_diff(repo, task, current_files, ref="HEAD", prefix=prefix)
+
+
+def capture_unpushed_diff(repo: Path, task: dict, current_files: dict[str, str]) -> dict:
+    """捕获当前工作区未提交改动 + 本地尚未 push 的提交差异（优先对齐 @{upstream}，无上游时回退 HEAD）。"""
+    repo_path = Path(repo)
+    if "repositories" in task:
+        head_res = _capture_git_head(repo_path, task, current_files)
+        if head_res:
+            return {**head_res, "base_ref": "HEAD"}
+        return {"source": "none", "base_ref": None, "changed": [], "diff": "", "incomplete_reason": None}
+    upstream_base = _resolve_upstream_base(repo_path)
+    if upstream_base:
+        changed, old_texts, new_texts = _collect_git_ref_diff(repo_path, task, current_files, ref=upstream_base)
+        if changed:
+            return {
+                "source": "git-upstream",
+                "base_ref": upstream_base,
+                "changed": changed,
+                "diff": unified_diff_between(old_texts, new_texts, changed),
+                "incomplete_reason": None,
+            }
+    head_res = _capture_git_head(repo_path, task, current_files)
+    if head_res:
+        return {**head_res, "base_ref": "HEAD"}
+    return {"source": "none", "base_ref": upstream_base or ("HEAD" if _has_git_commit(repo_path, "HEAD") else None), "changed": [], "diff": "", "incomplete_reason": None}
 
 
 def _capture_git_head(repo: Path, task: dict, current_files: dict[str, str]) -> dict | None:

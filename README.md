@@ -13,7 +13,7 @@ Developer Harness 基于 Python 3.12+ 标准库实现（核心零第三方依赖
 
 由 [ClayExc](https://github.com/ClayExc) 设计与维护。
 
-[产品守则](产品守则.md) · [协作规范](AGENTS.md) · [完整操作手册](docs/使用手册.md) · [多 Agent 工作流](docs/多Agent工作流.md) · [发布核验](docs/发布核验.md) · [更新日志](CHANGELOG.md)
+[产品守则](产品守则.md) · [协作规范](AGENTS.md) · [确定性对照评测](benchmarks/README.md) · [完整操作手册](docs/使用手册.md) · [多 Agent 工作流](docs/多Agent工作流.md) · [发布核验](docs/发布核验.md) · [更新日志](CHANGELOG.md)
 
 ---
 
@@ -61,25 +61,28 @@ uv tool update-shell
 harness --version
 ~~~
 
-### 运行内置示例
+### 运行内置示例与离线对照评测
 
-使用 [examples/minimal-demo](examples/minimal-demo/) 验证需求验收矩阵与隔离执行流程：
+使用 [examples/minimal-demo](examples/minimal-demo/) 验证需求验收矩阵，或运行 10 场景离线对照评测（零 API Key、纯确定性门禁）：
 
 ~~~powershell
-harness run examples/minimal-demo/task.json
+harness run examples/minimal-demo
+python benchmarks/run_benchmark.py
 ~~~
+
+> 离线确定性评测实测结果（详情见 [benchmarks/README.md](benchmarks/README.md)）：9 类典型假绿/泄漏/回归/漏交/降级/大 Diff 超窗缺陷中 **Developer Harness 拦截 9/9**（裸检查 0/9），阴性对照误报 **0**，全程约 5.5 秒、0 Token 消耗。
 
 ### 零配置接入现有项目
 
-在任意包含 `tests/` 目录的 Python 仓库根目录执行（未安装时可用 `python -m harness` 替代）：
+在任意 Python / TypeScript / JavaScript / Go / Rust 仓库根目录执行（未安装时可用 `python -m harness` 替代）：
 
 ~~~powershell
 harness doctor
-harness run
+harness run --changes               # 隔离测试 + 未推送/未提交改动门禁 + 影响调用方分析
 harness review
 ~~~
 
-首次执行 `harness run` 时自动推断源码范围与测试命令，并生成 `.harness/default-task.json`。
+首次执行 `harness run` 时自动推断源码范围与测试命令，并生成 `.harness/default-task.json`；在 GitHub Actions 中附加 `--github-summary` 即可将需求验收矩阵与历史契约回归表直接写入 PR / Step Summary（模板见 [examples/github-actions/harness-check.yml](examples/github-actions/harness-check.yml)）。
 
 ---
 
@@ -108,9 +111,9 @@ harness setup --uninstall --scope project          # 按 SHA-256 台账安全卸
 
 ## 核心工程机制
 
-- **差异重建与静态安全门禁（`diffing.py` / `guard.py`）**：按 `change.patch` → 计划基线快照 `baseline-files/` → `Git HEAD` 优先级重建统一差异（`review.patch`），跨轮修复时额外生成相对上次打回快照的增量差异（`incremental.patch`）。对真实差异强制执行硬编码密钥、`readonly_files` 保护及 `RH-*` / `SECURITY` 静态扫描，并结合三级风险路由（`LIGHT` / `STANDARD` / `STRICT`）动态确定审查深度；基线证据缺失时收敛为 `INCOMPLETE`。
+- **差异重建、大 Diff 分块与静态安全门禁（`diffing.py` / `guard.py`）**：按 `change.patch` → 计划基线快照 `baseline-files/` → `Git HEAD` 优先级重建统一差异（`review.patch`），跨轮修复时额外生成增量差异（`incremental.patch`），`run --changes` 支持一键扫描未推送与未提交改动。大 Diff 按文件风险优先级打包并执行有界分块审查（最多 3 轮），超出窗口的代码文件显式输出 `PARTIAL_DIFF` 并禁止自动批准，杜绝静默截断。
 - **需求验收矩阵与活契约（`acceptance.py`）**：将结构化 `acceptance` 条目硬绑定至 JUnit XML、`unittest -v` / `pytest -v` 执行结果、声明式业务断言与源码快照文件清单，区分 `PASS` / `FAILED` / `UNVERIFIED`；已验收条目持久化至 `.harness/contracts.json` 参与后续变更回归校验。
-- **静态 AST 上下文装配与跨轮评审收敛（`context.py` / `convergence.py`）**：使用标准库 Python AST 解析直接依赖、反向调用方与关联测试，结合项目规范与历史失败/阻塞记录按角色装配有界上下文。`review --provider codex|deepseek` 并发执行验证缺口与边界条件双视角独立审查，并通过持久化台账（`reviews.json`）校验原角色提交的当前文件逐字代码片段后方可关闭历史阻塞。
+- **跨语言静态上下文装配与跨轮评审收敛（`context.py` / `convergence.py`）**：零依赖支持 Python AST 及 TypeScript/JavaScript、Go、Rust 轻量导入/调用方/关联测试解析，结合项目规范与历史失败/阻塞记录按角色装配有界上下文。`review --provider codex|deepseek` 并发执行验证缺口与边界条件双视角独立审查，并通过持久化台账（`reviews.json`）校验原角色提交的当前文件逐字代码片段后方可关闭历史阻塞。
 - **内置多 Agent 编排与零依赖任务树（`agents.py` / `modules.py` / `tickets.py` / `epic.py`）**：支持 `harness auto` / `resume`（DAG 拓扑调度、文件读写冲突检测、代码与上下文指纹断点复用、跨调用 Token/次数/超时预算与显式限流切换）及纯标准库实现的 `harness epic` / `board` / `epic-resume` 依赖任务树。
 - **发布一致性核验与只读故障取证（`release.py` / `evidence.py` / `alerts.py` / `investigation.py`）**：`preflight --ref HEAD` 在隔离 Git 提交副本中测试并构建产物、记录 SHA-256 摘要；`verify` 核对实例环境、提交号、产物指纹及声明式多采样 Canary 断言；`watch` / `schedule` / `alerts` 维护本地 SQLite 告警状态机与 `harness.check.result` Webhook 投递；`investigate` 通过 6 个受限只读工具执行有界多步 JSON Tool Calling，强制防重复调用、输出截断与 `tool:N` 证据引用校验。
 - **跨运行指标统计（`metrics.py`）**：`harness history [task] --stats [--json]` 与 `harness jobs --stats [--json]` 只读汇总历史通过率、拦截率、耗时、Guard 阻断与 Token 消耗。

@@ -268,6 +268,15 @@ class Workflow:
         if contracts_summary is None:
             contracts_summary = acceptance.evaluate_contracts(self.repo, self.task, result, out)
         contracts_md = acceptance.format_contracts_markdown(contracts_summary)
+        active_diff_text = inc_patch if inc_patch else (patch_text or "")
+        active_cap = 10000 if inc_patch else diffing.DEFAULT_REVIEW_DIFF_CHARS
+        active_coverage = diffing.pack_diff_for_review(
+            active_diff_text,
+            max_chars=active_cap,
+            guard_report=guard_report,
+            priority_files=inc_changed or changed,
+        )
+        diff_cov_md = diffing.format_diff_coverage_markdown(active_coverage)
         guide = out / "review.md"
         parts = ["# 审查工作单", self.task["requirement"], f"运行 {result['id']} · {result['status']}",
                  tier_line, "[测试报告](report.md)", f"[计划](../plans/{self.key}/plan.md)"]
@@ -277,6 +286,8 @@ class Workflow:
             parts.append(diff_link)
         if incomplete_reason:
             parts.append(f"> 审查证据不足（INCOMPLETE）：{incomplete_reason}")
+        if diff_cov_md:
+            parts.append(diff_cov_md.rstrip("\n"))
         if acc_md:
             parts.append(acc_md.rstrip("\n"))
         if contracts_md:
@@ -360,17 +371,21 @@ class Workflow:
                     "Previously accepted business contracts regression check:\n" + contracts_md.rstrip("\n")
                 )
             if inc_patch:
-                inc_excerpt = inc_patch[:10000] + ("\n...[incremental diff truncated]" if len(inc_patch) > 10000 else "")
                 context_parts.append(
                     f"Repair round scope (focus review on these newly changed files and verify open ledger blockers): "
                     f"{json.dumps(inc_changed, ensure_ascii=False)}\n"
-                    f"Incremental repair diff since last blocked review (run {prev_run_id}):\n{inc_excerpt}"
+                    f"Incremental repair diff since last blocked review (run {prev_run_id}):\n{active_coverage['text']}"
                 )
             if patch_text:
-                cap = 4000 if inc_patch else 12000
-                excerpt = patch_text[:cap] + ("\n...[diff truncated]" if len(patch_text) > cap else "")
-                label = "Full baseline diff reference" if inc_patch else "Diff excerpt"
-                context_parts.append(f"{label}:\n{excerpt}")
+                if inc_patch:
+                    ref_cov = diffing.pack_diff_for_review(
+                        patch_text, max_chars=4000, guard_report=guard_report, priority_files=inc_changed or changed
+                    )
+                    context_parts.append(f"Full baseline diff reference:\n{ref_cov['text']}")
+                else:
+                    context_parts.append(f"Diff excerpt:\n{active_coverage['text']}")
+            if diff_cov_md:
+                context_parts.append(diff_cov_md.rstrip("\n"))
             if guard_md:
                 context_parts.append(guard_md.rstrip("\n"))
             if ctx_md:
@@ -384,26 +399,68 @@ class Workflow:
             if review_principles:
                 context_parts.append(f"Project principles (产品守则.md):\n{review_principles}")
             context_body = "\n\n".join(context_parts)
-            decisions = {}
-            with ThreadPoolExecutor(max_workers=len(prompts)) as pool:
-                jobs = {
-                    role: pool.submit(
-                        provider,
-                        role,
-                        common + lens_text + ledger.prompt(role) + "\n" + context_body,
-                    )
-                    for role, lens_text in prompts.items()
-                }
-                for role, job in jobs.items():
-                    reply = job.result()
-                    if not isinstance(reply, dict):
-                        raise ValueError(f"{role} 必须返回 JSON 对象")
-                    save(out / f"referee-{role}.json", reply)
-                    count, _ = parse_verdict(reply.get("gate"))
-                    reply_note = reply.get("note")
-                    if not isinstance(reply_note, str) or not reply_note.strip():
-                        raise ValueError("审查缺少依据")
-                    decisions[role] = (count, reply)
+
+            def _run_referee_pass(body: str, suffix: str = "") -> dict:
+                pass_decisions = {}
+                with ThreadPoolExecutor(max_workers=len(prompts)) as pool:
+                    jobs = {
+                        role: pool.submit(
+                            provider,
+                            role,
+                            common + lens_text + ledger.prompt(role) + "\n" + body,
+                        )
+                        for role, lens_text in prompts.items()
+                    }
+                    for role, job in jobs.items():
+                        reply = job.result()
+                        if not isinstance(reply, dict):
+                            raise ValueError(f"{role} 必须返回 JSON 对象")
+                        save(out / f"referee-{role}{suffix}.json", reply)
+                        count, _ = parse_verdict(reply.get("gate"))
+                        reply_note = reply.get("note")
+                        if not isinstance(reply_note, str) or not reply_note.strip():
+                            raise ValueError("审查缺少依据")
+                        pass_decisions[role] = (count, reply)
+                return pass_decisions
+
+            decisions = _run_referee_pass(context_body)
+            covered_files = set(active_coverage["included_files"]) | set(active_coverage["truncated_files"])
+            remaining_code = list(active_coverage["omitted_code_files"])
+            chunks_reviewed = 1
+            while remaining_code and chunks_reviewed < diffing.MAX_REVIEW_DIFF_CHUNKS:
+                next_cov = diffing.pack_diff_for_review(
+                    active_diff_text,
+                    max_chars=active_cap,
+                    guard_report=guard_report,
+                    priority_files=remaining_code,
+                    skip_files=covered_files,
+                )
+                if not next_cov["text"] or not (next_cov["included_files"] or next_cov["truncated_files"]):
+                    break
+                chunks_reviewed += 1
+                chunk_files = [*next_cov["included_files"], *next_cov["truncated_files"]]
+                chunk_body = "\n\n".join([
+                    f"Requirement: {self.task['requirement']}",
+                    f"Additional diff chunk {chunks_reviewed} (files not covered in previous pass): "
+                    f"{json.dumps(chunk_files, ensure_ascii=False)}",
+                    f"Test summary:\n{test_summary}",
+                    f"Diff chunk:\n{next_cov['text']}",
+                ])
+                chunk_decisions = _run_referee_pass(chunk_body, suffix=f"-chunk{chunks_reviewed}")
+                for role, (c_count, c_reply) in chunk_decisions.items():
+                    base_count, base_reply = decisions[role]
+                    merged_count = base_count + c_count
+                    merged_reply = dict(base_reply)
+                    if c_count:
+                        merged_blockers = list(base_reply.get("blockers") or [])
+                        merged_blockers.extend(c_reply.get("blockers") or [])
+                        merged_reply["blockers"] = merged_blockers
+                        merged_reply["gate"] = f"REVIEW_VERDICT: blocking={merged_count}"
+                        merged_reply["note"] = f"{base_reply['note'].strip()} | [chunk {chunks_reviewed}] {c_reply['note'].strip()}"
+                    decisions[role] = (merged_count, merged_reply)
+                covered_files.update(chunk_files)
+                remaining_code = list(next_cov["omitted_code_files"])
+
             current_texts = {
                 p: diffing._read_text_safe(self.repo, p) or ""
                 for p in result.get("files", {})
@@ -415,7 +472,7 @@ class Workflow:
                 decisions,
                 current_texts,
             )
-            final_verdict = "changes" if open_issues else "approve"
+            final_verdict = "changes" if (open_issues or remaining_code) else "approve"
             note_lines = []
             for role, (count, data) in decisions.items():
                 detail = data["note"].strip()
@@ -433,15 +490,31 @@ class Workflow:
                     f"{issue_id}: {item['reason']}" for issue_id, item in sorted(open_issues.items())
                 )
                 note_lines.append(f"未关闭阻塞 {len(open_issues)} 项（{open_summary}）")
+            if remaining_code:
+                note_lines.append(
+                    f"PARTIAL_DIFF: 以下变更代码文件超出分块审查上限（{chunks_reviewed} 轮）未能完整审查："
+                    + "、".join(remaining_code)
+                    + "（禁止静默批准，请拆分改动或人工复核）"
+                )
             provider_name = getattr(provider, "name", "provider")
-            save(out / "review.json", dict(
+            review_record = dict(
                 verdict=final_verdict,
                 note="\n".join(note_lines),
                 reviewer=f"independent-{provider_name}",
                 at=now(),
                 run_id=result["id"],
                 binding=fingerprint(result),
-            ))
+            )
+            if active_coverage["is_partial"] or chunks_reviewed > 1:
+                review_record["diff_coverage"] = dict(
+                    chunks_reviewed=chunks_reviewed,
+                    total_files=active_coverage["total_files"],
+                    covered_files=sorted(covered_files),
+                    truncated_files=active_coverage["truncated_files"],
+                    unreviewed_code_files=remaining_code,
+                    partial_diff=bool(remaining_code),
+                )
+            save(out / "review.json", review_record)
             self._save_review_checkpoint(result, final_verdict, changed)
             return guide
         if verdict:

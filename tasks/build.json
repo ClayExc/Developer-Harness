@@ -31,6 +31,7 @@
     "tests/test_context.py",
     "tests/test_metrics.py",
     "tests/test_acceptance.py",
+    "tests/test_v101_features.py",
     "harness/assets/SKILL.md"
   ],
   "require_count": true,
@@ -50,6 +51,6 @@
       "--wheel",
       "--quiet"
     ],
-    "artifact": "dist/developer_harness-1.0.0-py3-none-any.whl"
+    "artifact": "dist/developer_harness-1.0.1-py3-none-any.whl"
   }
 }

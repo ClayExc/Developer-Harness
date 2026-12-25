@@ -38,8 +38,8 @@ When the user asks to implement, verify, or review a requirement:
 ### 1. Development Stage (Zero-Config Start -> Contracted Review & Acceptance)
 Start immediately in a project root without authoring JSON first:
 - `harness doctor` — check Python >= 3.12, `git`, optional extras, providers, and current stage readiness.
-- `harness run [task.json]` — run tests in an isolated source snapshot, verify non-zero test execution, evaluate the Requirement Acceptance Matrix, and check historical `.harness/contracts.json` regressions.
-- `harness review [task.json] [--provider codex|deepseek]` — capture real diff (`review.patch` + cross-round `incremental.patch`), run static honesty/secret guardrails, risk-based tiering (`LIGHT`/`STANDARD`/`STRICT`), AST related context, and generate `review.md` (or run external independent dual review with `ReviewLedger`).
+- `harness run [dir|task.json] [--changes] [--github-summary]` — auto-detect Python/TS/JS/Go/Rust projects, run tests in an isolated source snapshot, verify non-zero test execution, optionally scan unpushed+uncommitted diffs (`--changes`), evaluate the Requirement Acceptance Matrix, and check historical `.harness/contracts.json` regressions.
+- `harness review [task.json] [--provider codex|deepseek]` — capture real diff (`review.patch` + cross-round `incremental.patch`), run static honesty/secret guardrails, risk-based tiering (`LIGHT`/`STANDARD`/`STRICT`), polyglot dependency/caller context, bounded multi-chunk review (`PARTIAL_DIFF` honesty gate), and generate `review.md` (or run external independent dual review with `ReviewLedger`).
 - `harness history [task.json] --stats` / `harness jobs --stats` — summarize pass rate, interception rate, latency, guard blocks, and token usage.
 - Graduate to a persisted contract when repeatable gating is needed:
   - `harness init [tasks/dev.json]` -> `harness plan` -> `harness run` -> `harness review` -> `harness accept`

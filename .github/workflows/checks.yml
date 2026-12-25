@@ -21,17 +21,18 @@ jobs:
         run: |
           python -m pip wheel ".[schedule]" -w dist
           python -m pip install --no-index --find-links dist "developer-harness[schedule]"
-      - name: Verify CLI and minimal demo
+      - name: Verify CLI, minimal demo, and deterministic benchmark
         env:
           PYTHONUTF8: "1"
         run: |
           harness --version
           harness doctor --json
-          harness run examples/minimal-demo/task.json
+          harness run examples/minimal-demo --github-summary
+          python benchmarks/run_benchmark.py
       - name: Run isolated self-checks
         env:
           PYTHONUTF8: "1"
         run: |
           harness plan tasks/self.json
-          harness run tasks/self.json
+          harness run tasks/self.json --github-summary
           harness review tasks/self.json

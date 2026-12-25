@@ -45,12 +45,13 @@ Requires **Python 3.12+** and **Git**.
 python -m pip install .
 harness --version
 
-# Run the built-in minimal demo
-harness run examples/minimal-demo/task.json
+# Run the built-in minimal demo & offline deterministic benchmark (0 API keys)
+harness run examples/minimal-demo
+python benchmarks/run_benchmark.py
 
-# Zero-config verification in any Python repository with tests/
+# Zero-config verification in Python / TS / JS / Go / Rust repos (with diff guard & caller impact)
 harness doctor
-harness run
+harness run --changes --github-summary
 harness review
 ```
 
@@ -75,8 +76,9 @@ harness setup --host all --scope project --pointer
 
 ## Architecture & Engineering Mechanisms
 
-- **Diff Reconstruction & Static Guardrails (`diffing.py`, `guard.py`)**: Reconstructs verified unified diffs (`review.patch`) and cross-round repair incremental diffs (`incremental.patch`), enforces secret/credential blocking, `readonly_files` protection, `RH-*` / `SECURITY` static rules, and 3-tier risk routing (`LIGHT` / `STANDARD` / `STRICT`).
-- **Deterministic AST Context & Cross-Round Convergence (`context.py`, `convergence.py`)**: Uses stdlib Python AST analysis to resolve direct imports, reverse callers, related tests, project constraints, and prior failure/blocker history per role. Dual independent reviewers require verbatim snippets from the current source files to close prior blockers in `reviews.json`.
+- **Diff Reconstruction, Chunked Review & Static Guardrails (`diffing.py`, `guard.py`)**: Reconstructs verified unified diffs (`review.patch`, `incremental.patch`, and unpushed+uncommitted `--changes` diffs), enforces secret/credential blocking and `readonly_files` protection, prioritizes high-risk code files over lockfiles/docs, runs bounded multi-chunk review on large diffs, and blocks silent auto-approval (`PARTIAL_DIFF`) when code files exceed the review window.
+- **Polyglot Static Context & Cross-Round Convergence (`context.py`, `convergence.py`)**: Zero-dependency Python AST plus TypeScript/JavaScript, Go, and Rust import/caller/test graph discovery, paired with `reviews.json` verbatim-snippet closure for prior blockers.
+- **GitHub Actions Step Summary & Deterministic Benchmark (`summary.py`, `benchmarks/run_benchmark.py`)**: Publishes Requirement Acceptance Matrices and Living Contract tables directly to `$GITHUB_STEP_SUMMARY` ([workflow template](examples/github-actions/harness-check.yml)), backed by a reproducible 10-case offline benchmark ([benchmarks/README.md](benchmarks/README.md): 9/9 defects caught vs 0/9 naive checks, 0 false positives).
 - **Optional Multi-Agent DAG & Stdlib Ticket Engine (`agents.py`, `modules.py`, `tickets.py`, `epic.py`)**: Supports DAG-scheduled parallel module edits with read/write conflict detection, fingerprint-verified resume, shared call/token/timeout budgets, and a zero-dependency in-process ticket tree (`epic` / `board`).
 - **Release Verification & Bounded Forensics (`release.py`, `evidence.py`, `alerts.py`, `investigation.py`)**: Verifies clean Git commit builds, artifact SHA-256 digests, declarative multi-sample Canary assertions, local SQLite alert deduplication (`harness.check.result`), and 6-tool read-only JSON tool calling with duplicate-call guards, output truncation, and `tool:N` citation enforcement.
 - **Cross-Run Metrics (`metrics.py`)**: `harness history --stats` and `harness jobs --stats` summarize pass/interception rates, latency, guard blocks, and token usage.

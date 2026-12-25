@@ -29,13 +29,27 @@ def _norm(path: str) -> str:
 
 def _is_test_path(path: str) -> bool:
     p = Path(_norm(path))
-    return ("tests" in p.parts or p.name.startswith("test_") or p.stem.endswith("_test")
-            or ".test." in p.name or ".spec." in p.name)
+    return (
+        "tests" in p.parts
+        or "__tests__" in p.parts
+        or p.name.startswith("test_")
+        or p.stem.endswith("_test")
+        or ".test." in p.name
+        or ".spec." in p.name
+    )
 
 
 def _stem(path: str) -> str:
     p = Path(_norm(path))
-    return p.parent.name if p.stem == "__init__" and p.parent.name else p.stem
+    if p.stem in {"__init__", "index", "mod"} and p.parent.name:
+        return p.parent.name
+    stem = p.stem
+    for suffix in (".test", ".spec", "_test"):
+        if stem.endswith(suffix) and len(stem) > len(suffix):
+            return stem[: -len(suffix)]
+    if stem.startswith("test_") and len(stem) > 5:
+        return stem[5:]
+    return stem
 
 
 def _safe_repo_file(repo: Path, rel_path: str, base: Path | None = None) -> Path | None:
@@ -144,8 +158,222 @@ def build_python_graph(repo: Path, files: list[str] | set[str]) -> dict:
     return {"imports": imports, "callers": {f: sorted(callers[f]) for f in py_files}, "symbols": symbols}
 
 
+_JS_EXTS = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")
+_JS_IMPORT_RE = re.compile(
+    r"""(?:import|export)\s+(?:[^'"]*?\s+from\s+)?['"]([^'"]+)['"]"""
+    r"""|require\(\s*['"]([^'"]+)['"]\s*\)"""
+    r"""|import\(\s*['"]([^'"]+)['"]\s*\)"""
+)
+_JS_SYMBOL_RE = re.compile(
+    r"^\s*(?:export\s+(?:default\s+)?)?(?:async\s+)?(?:function|class|const|let|type|interface)\s+([A-Za-z_$][A-Za-z0-9_$]*)",
+    re.M,
+)
+_GO_IMPORT_SINGLE_RE = re.compile(r'^\s*import\s+(?:[A-Za-z_.\w]+\s+)?"([^"]+)"', re.M)
+_GO_IMPORT_BLOCK_RE = re.compile(r"^\s*import\s*\((.*?)\)", re.M | re.S)
+_GO_STRING_RE = re.compile(r'"([^"]+)"')
+_GO_SYMBOL_RE = re.compile(
+    r"^\s*(?:func\s+(?:\([^)]*\)\s*)?([A-Za-z_][A-Za-z0-9_]*)|type\s+([A-Za-z_][A-Za-z0-9_]*)\s+(?:struct|interface))",
+    re.M,
+)
+_RUST_MOD_RE = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;", re.M)
+_RUST_USE_RE = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?use\s+((?:crate|super|self)(?:::[A-Za-z_][A-Za-z0-9_]*)+)", re.M)
+_RUST_SYMBOL_RE = re.compile(
+    r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:fn|struct|enum|trait)\s+([A-Za-z_][A-Za-z0-9_]*)",
+    re.M,
+)
+
+
+def _resolve_js_spec(rel: str, spec: str, file_set: set[str]) -> str | None:
+    if not spec.startswith("."):
+        return None
+    base_dir = Path(rel).parent
+    raw = (base_dir / spec).as_posix()
+    # Normalize ../ and ./ deterministically without touching disk
+    parts: list[str] = []
+    for part in raw.split("/"):
+        if part in {"", "."}:
+            continue
+        if part == "..":
+            if parts:
+                parts.pop()
+            else:
+                return None
+        else:
+            parts.append(part)
+    norm = "/".join(parts)
+    if not norm:
+        return None
+    if norm in file_set:
+        return norm
+    # Strip .js/.mjs/.cjs extension (TypeScript ESM often imports ./foo.js for foo.ts)
+    stem = norm
+    for ext in (".js", ".jsx", ".mjs", ".cjs"):
+        if norm.endswith(ext):
+            stem = norm[: -len(ext)]
+            break
+    for ext in _JS_EXTS:
+        if f"{stem}{ext}" in file_set:
+            return f"{stem}{ext}"
+    for ext in _JS_EXTS:
+        if f"{norm}/index{ext}" in file_set:
+            return f"{norm}/index{ext}"
+    return None
+
+
+def _extend_js_graph(repo_path: Path, repo_base: Path, file_list: list[str], imports: dict, callers: dict, symbols: dict) -> None:
+    js_files = [f for f in file_list if Path(f).suffix.lower() in _JS_EXTS]
+    if not js_files:
+        return
+    file_set = set(js_files)
+    for rel in js_files:
+        imports.setdefault(rel, [])
+        callers.setdefault(rel, set())
+        symbols.setdefault(rel, [])
+        target = _safe_repo_file(repo_path, rel, repo_base)
+        if not target:
+            continue
+        try:
+            text = target.read_text(encoding="utf-8-sig", errors="replace")
+        except OSError:
+            continue
+        deps: set[str] = set()
+        for m in _JS_IMPORT_RE.finditer(text):
+            spec = m.group(1) or m.group(2) or m.group(3)
+            if spec and (hit := _resolve_js_spec(rel, spec, file_set)) and hit != rel:
+                deps.add(hit)
+        imports[rel] = sorted(deps)
+        for dep in deps:
+            callers.setdefault(dep, set()).add(rel)
+        symbols[rel] = sorted({m.group(1) for m in _JS_SYMBOL_RE.finditer(text)})
+
+
+def _extend_go_graph(repo_path: Path, repo_base: Path, file_list: list[str], imports: dict, callers: dict, symbols: dict) -> None:
+    go_files = [f for f in file_list if f.endswith(".go")]
+    if not go_files:
+        return
+    dir_sources: dict[str, list[str]] = {}
+    for rel in go_files:
+        imports.setdefault(rel, [])
+        callers.setdefault(rel, set())
+        symbols.setdefault(rel, [])
+        if not rel.endswith("_test.go"):
+            dir_sources.setdefault(Path(rel).parent.as_posix(), []).append(rel)
+    for rel in go_files:
+        target = _safe_repo_file(repo_path, rel, repo_base)
+        if not target:
+            continue
+        try:
+            text = target.read_text(encoding="utf-8-sig", errors="replace")
+        except OSError:
+            continue
+        deps: set[str] = set()
+        pkg_dir = Path(rel).parent.as_posix()
+        # Same-package tests depend on sibling source files in the same Go package
+        if rel.endswith("_test.go"):
+            for sib in dir_sources.get(pkg_dir, ()):
+                if sib != rel:
+                    deps.add(sib)
+        raw_imports = [m.group(1) for m in _GO_IMPORT_SINGLE_RE.finditer(text)]
+        for block in _GO_IMPORT_BLOCK_RE.finditer(text):
+            raw_imports.extend(m.group(1) for m in _GO_STRING_RE.finditer(block.group(1)))
+        for imp in raw_imports:
+            imp_norm = imp.strip("/")
+            for d, srcs in dir_sources.items():
+                if d in {"", "."}:
+                    continue
+                if imp_norm == d or imp_norm.endswith("/" + d):
+                    for s in srcs:
+                        if s != rel:
+                            deps.add(s)
+        imports[rel] = sorted(deps)
+        for dep in deps:
+            callers.setdefault(dep, set()).add(rel)
+        syms = set()
+        for m in _GO_SYMBOL_RE.finditer(text):
+            name = m.group(1) or m.group(2)
+            if name:
+                syms.add(name)
+        symbols[rel] = sorted(syms)
+
+
+def _extend_rust_graph(repo_path: Path, repo_base: Path, file_list: list[str], imports: dict, callers: dict, symbols: dict) -> None:
+    rs_files = [f for f in file_list if f.endswith(".rs")]
+    if not rs_files:
+        return
+    file_set = set(rs_files)
+    # Build crate::a::b lookup for src/...
+    crate_lookup: dict[str, str] = {}
+    for rel in rs_files:
+        p = Path(rel).with_suffix("")
+        parts = p.parts
+        if parts and parts[0] == "src":
+            parts = parts[1:]
+        if parts and parts[-1] == "mod":
+            parts = parts[:-1]
+        if parts:
+            crate_lookup["::".join(parts)] = rel
+    for rel in rs_files:
+        imports.setdefault(rel, [])
+        callers.setdefault(rel, set())
+        symbols.setdefault(rel, [])
+        target = _safe_repo_file(repo_path, rel, repo_base)
+        if not target:
+            continue
+        try:
+            text = target.read_text(encoding="utf-8-sig", errors="replace")
+        except OSError:
+            continue
+        deps: set[str] = set()
+        parent = Path(rel).parent
+        for m in _RUST_MOD_RE.finditer(text):
+            mod = m.group(1)
+            for cand in (f"{parent.as_posix()}/{mod}.rs", f"{parent.as_posix()}/{mod}/mod.rs"):
+                norm_c = _norm(cand)
+                if norm_c in file_set and norm_c != rel:
+                    deps.add(norm_c)
+        for m in _RUST_USE_RE.finditer(text):
+            segs = m.group(1).split("::")
+            if segs[0] == "crate":
+                rest = segs[1:]
+                for i in range(len(rest), 0, -1):
+                    key = "::".join(rest[:i])
+                    if key in crate_lookup and crate_lookup[key] != rel:
+                        deps.add(crate_lookup[key])
+                        break
+            elif segs[0] == "super" and len(segs) >= 2:
+                cand_mod = segs[1]
+                for base_dir in (parent, parent.parent):
+                    for cand in (f"{base_dir.as_posix()}/{cand_mod}.rs", f"{base_dir.as_posix()}/{cand_mod}/mod.rs"):
+                        norm_c = _norm(cand)
+                        if norm_c in file_set and norm_c != rel:
+                            deps.add(norm_c)
+        imports[rel] = sorted(deps)
+        for dep in deps:
+            callers.setdefault(dep, set()).add(rel)
+        symbols[rel] = sorted({m.group(1) for m in _RUST_SYMBOL_RE.finditer(text)})
+
+
+def build_code_graph(repo: Path, files: list[str] | set[str]) -> dict:
+    """构建跨语言（Python AST + TS/JS + Go + Rust 轻量静态解析）依赖图、调用方与符号表。"""
+    repo_path, repo_base = Path(repo), Path(repo).resolve()
+    file_list = sorted({_norm(f) for f in files if _norm(f)})
+    py_graph = build_python_graph(repo_path, file_list)
+    imports: dict[str, list[str]] = {k: list(v) for k, v in py_graph["imports"].items()}
+    callers: dict[str, set[str]] = {k: set(v) for k, v in py_graph["callers"].items()}
+    symbols: dict[str, list[str]] = {k: list(v) for k, v in py_graph["symbols"].items()}
+    _extend_js_graph(repo_path, repo_base, file_list, imports, callers, symbols)
+    _extend_go_graph(repo_path, repo_base, file_list, imports, callers, symbols)
+    _extend_rust_graph(repo_path, repo_base, file_list, imports, callers, symbols)
+    all_keys = sorted(imports.keys() | callers.keys() | symbols.keys())
+    return {
+        "imports": {k: imports.get(k, []) for k in all_keys},
+        "callers": {k: sorted(callers.get(k, set())) for k in all_keys},
+        "symbols": {k: symbols.get(k, []) for k in all_keys},
+    }
+
+
 def discover_related_tests(files: list[str] | set[str], target_files: list[str], graph: dict) -> list[str]:
-    """通过 AST 反向依赖与命名约定发现目标文件的关联测试。"""
+    """通过静态反向依赖与跨语言命名约定发现目标文件的关联测试。"""
     test_files = sorted({_norm(f) for f in files if _norm(f) and _is_test_path(f)})
     test_set = set(test_files)
     targets = [_norm(t) for t in target_files if _norm(t)]
@@ -157,7 +385,10 @@ def discover_related_tests(files: list[str] | set[str], target_files: list[str],
                 found.add(norm_c)
     stems = {_stem(t) for t in targets if _stem(t)}
     for tf in test_files:
-        if tf not in target_set and any(Path(tf).stem in {f"test_{s}", f"{s}_test", f"{s}.test", f"{s}.spec"} for s in stems):
+        if tf not in target_set and (
+            _stem(tf) in stems
+            or any(Path(tf).stem in {f"test_{s}", f"{s}_test", f"{s}.test", f"{s}.spec"} for s in stems)
+        ):
             found.add(tf)
     return sorted(found)
 
@@ -251,7 +482,7 @@ def assemble_context(
     """基于静态 AST 依赖图与角色优先级装配精简、透明的上下文文件集。"""
     repo_path, repo_base = Path(repo), Path(repo).resolve()
     file_list = sorted({_norm(f) for f in (files.keys() if isinstance(files, dict) else files) if _norm(f)})
-    graph = build_python_graph(repo_path, file_list)
+    graph = build_code_graph(repo_path, file_list)
     changed = list(dict.fromkeys(_norm(f) for f in changed_files if _norm(f)))
     if changed:
         core_files = [f for f in changed if not _is_test_path(f)] or list(changed)

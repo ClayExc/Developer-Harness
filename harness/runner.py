@@ -134,6 +134,28 @@ def report(out, task, result, prior):
             lines.append("任务配置发生变化，请核对需求和验收条件后再比较。")
         if changes:
             lines.append("与上次相比变更的输入文件 " + "、".join(changes))
+    if result.get("changes"):
+        chg = result["changes"]
+        changed_list = chg.get("changed") or []
+        lines.extend([
+            "",
+            "## 当前改动与门禁扫描",
+            "",
+            f"- 对比基准：`{chg.get('source', 'none')}`"
+            + (f"（`{chg['base_ref'][:12]}`）" if chg.get("base_ref") else ""),
+            f"- 变更文件数：{len(changed_list)}",
+            f"- 诚实门禁：{chg.get('guard_summary', '未发现阻断项或风险信号')}",
+        ])
+        if (out / "changes.patch").exists():
+            lines.append("- 差异补丁：[changes.patch](changes.patch)")
+        if changed_list:
+            lines.append("- 变更文件：" + "、".join(f"`{p}`" for p in changed_list))
+        if chg.get("affected_callers"):
+            lines.append("- 受影响调用方：" + "、".join(f"`{p}`" for p in chg["affected_callers"]))
+        if chg.get("related_tests"):
+            lines.append("- 关联测试：" + "、".join(f"`{p}`" for p in chg["related_tests"]))
+        if chg.get("guard_markdown"):
+            lines.extend(["", chg["guard_markdown"].rstrip("\n")])
     acc_md = format_acceptance_markdown(result.get("acceptance"))
     if acc_md:
         lines.extend(["", acc_md.rstrip("\n")])
@@ -175,7 +197,7 @@ def evidence_files(out):
             if p.is_file()}
 
 
-def run(path, ref=None, *, phase="run"):
+def run(path, ref=None, *, phase="run", scan_changes=False):
     start = monotonic()
     task = checked(read(path))
     repo = (path.parent / task["project"]).resolve()
@@ -210,6 +232,50 @@ def run(path, ref=None, *, phase="run"):
     except (OSError, ValueError, ParseError, subprocess.SubprocessError) as exc:
         status, detail = "INCOMPLETE", str(exc)
     result.update(status=status, detail=detail)
+    if scan_changes and ref is None and repo.is_dir():
+        from . import context as ctx_mod
+        from . import diffing as diff_mod
+        from . import guard as guard_mod
+
+        chg_info = diff_mod.capture_unpushed_diff(repo, task, result.get("files", {}))
+        chg_diff = chg_info.get("diff") or ""
+        chg_files = list(chg_info.get("changed") or [])
+        readonly = task.get("readonly_files", ())
+        if chg_diff:
+            (out / "changes.patch").write_text(chg_diff, encoding="utf8")
+            guard_rep = guard_mod.scan_diff(chg_diff, protected_files=readonly)
+        else:
+            path_blocks = guard_mod.scan_paths(chg_files, readonly)
+            tags = sorted({item["tag"] for item in path_blocks})
+            guard_rep = {
+                "blocking": path_blocks,
+                "warnings": [],
+                "tags": tags,
+                "summary": f"阻断 {len(path_blocks)} 项（{', '.join(tags)}）" if path_blocks else "未发现阻断项或风险信号",
+            }
+        ctx = ctx_mod.assemble_context(
+            repo,
+            task,
+            result.get("files", {}),
+            role="reviewer",
+            changed_files=chg_files,
+            base_dir=base,
+        )
+        result["changes"] = {
+            "source": chg_info.get("source", "none"),
+            "base_ref": chg_info.get("base_ref"),
+            "changed": chg_files,
+            "guard_summary": guard_rep["summary"],
+            "blocking_count": len(guard_rep["blocking"]),
+            "warning_count": len(guard_rep["warnings"]),
+            "affected_callers": ctx.get("callers") or [],
+            "related_tests": ctx.get("related_tests") or [],
+            "guard_markdown": guard_mod.format_markdown(guard_rep),
+        }
+        if status == "PASS" and guard_rep["blocking"]:
+            status = "COMMAND_FAILED"
+            detail = "当前改动触发诚实门禁阻断：" + guard_rep["summary"]
+            result.update(status=status, detail=detail)
     acc_summary = evaluate_acceptance(task, result, out)
     if acc_summary is not None:
         result["acceptance"] = acc_summary

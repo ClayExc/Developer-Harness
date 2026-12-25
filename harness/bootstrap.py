@@ -1,6 +1,7 @@
 """Zero-config bootstrap, progressive L0-L3 task scaffolding, and Skill export."""
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import re
@@ -77,6 +78,73 @@ def _build_release_config(repo: Path) -> dict[str, Any]:
     return {"build": build_cmd, "artifact": f"dist/{norm_name}-{version.strip()}-py3-none-any.whl"}
 
 
+def _infer_polyglot_task(repo: Path, requirement: str) -> dict[str, Any] | None:
+    """当项目没有传统 Python tests/ 目录时，自动推断根目录 Python 测试或 Node/TS/Go/Rust 项目。"""
+    root_py_tests = sorted(
+        p.name for p in repo.iterdir()
+        if p.is_file() and (p.name.startswith("test_") or p.name.endswith("_test.py")) and p.suffix == ".py"
+    )
+    if root_py_tests:
+        python = repo / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        exe = str(python) if python.exists() else "{python}"
+        use_pytest = (repo / "pytest.ini").exists() or any(
+            "def test_" in (repo / name).read_text(encoding="utf-8", errors="replace")
+            and "unittest.TestCase" not in (repo / name).read_text(encoding="utf-8", errors="replace")
+            for name in root_py_tests
+        )
+        command = [exe, "-m", "pytest", "-q", "--junitxml={junit}"] if use_pytest else [
+            exe, "-m", "unittest", "discover", "-s", ".", "-p", "test_*.py", "-v"
+        ]
+        include = ["*.py", "pyproject.toml", "pytest.ini"]
+        include.extend(
+            f"{d.name}/**/*.py" for d in repo.iterdir()
+            if d.is_dir() and not d.name.startswith(".") and (d.name == "src" or (d / "__init__.py").is_file())
+        )
+        return dict(requirement=requirement, project=str(repo), include=include, command=command, require_count=True)
+
+    pkg_json = repo / "package.json"
+    if pkg_json.is_file():
+        try:
+            pkg = json.loads(pkg_json.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            pkg = {}
+        scripts = pkg.get("scripts") if isinstance(pkg, dict) else None
+        test_script = scripts.get("test") if isinstance(scripts, dict) else None
+        has_valid_script = (
+            isinstance(test_script, str)
+            and bool(test_script.strip())
+            and "no test specified" not in test_script.lower()
+        )
+        include = ["package.json", "tsconfig.json", "*.ts", "*.tsx", "*.js", "*.jsx", "*.mjs", "*.cjs"]
+        for sub in ("src", "lib", "tests", "__tests__"):
+            if (repo / sub).is_dir():
+                include.append(f"{sub}/**/*")
+        cmd = ["npm", "test"] if has_valid_script else ["node", "--test"]
+        return dict(requirement=requirement, project=str(repo), include=include, command=cmd, require_count=True)
+
+    if (repo / "go.mod").is_file():
+        return dict(
+            requirement=requirement,
+            project=str(repo),
+            include=["go.mod", "go.sum", "*.go", "**/*.go"],
+            command=["go", "test", "-v", "./..."],
+            require_count=True,
+        )
+
+    if (repo / "Cargo.toml").is_file():
+        include = ["Cargo.toml", "Cargo.lock", "src/**/*.rs"]
+        if (repo / "tests").is_dir():
+            include.append("tests/**/*.rs")
+        return dict(
+            requirement=requirement,
+            project=str(repo),
+            include=include,
+            command=["cargo", "test"],
+            require_count=True,
+        )
+    return None
+
+
 def infer_project_task(
     project: Path,
     *,
@@ -84,9 +152,15 @@ def infer_project_task(
     task_parent: Path | None = None,
     with_release: bool = False,
 ) -> dict[str, Any]:
-    """Infer a validated task manifest from a Python project's layout."""
+    """Infer a validated task manifest from a Python, Node/TS, Go, or Rust project's layout."""
     repo = Path(project).resolve()
-    task = task_for(repo, None, requirement)
+    try:
+        task = task_for(repo, None, requirement)
+    except ValueError:
+        poly = _infer_polyglot_task(repo, requirement)
+        if poly is None:
+            raise
+        task = poly
     if task_parent is not None:
         task["project"] = _relpath_str(repo, Path(task_parent).resolve())
     include = list(task["include"])
@@ -108,10 +182,13 @@ def resolve_task(
     *,
     create_default: bool = False,
 ) -> tuple[Path, str]:
-    """Resolve an explicit or convention-based task manifest path."""
+    """Resolve an explicit or convention-based task manifest path (also accepts a project directory)."""
     base = Path(cwd).resolve() if cwd is not None else Path.cwd().resolve()
     if task_arg is not None:
-        return _resolve_from(task_arg, base), "explicit"
+        resolved = _resolve_from(task_arg, base)
+        if resolved.is_dir():
+            return resolve_task(None, cwd=resolved, create_default=create_default)
+        return resolved, "explicit"
     default_path = base / DEFAULT_TASK_REL
     if default_path.is_file():
         return default_path.resolve(), "existing-default"
@@ -126,6 +203,9 @@ def resolve_task(
         if len(candidates) > 1:
             names = "、".join(p.relative_to(base).as_posix() for p in candidates)
             raise ValueError(f"检测到多个任务清单（{names}），请显式指定任务文件路径")
+    root_task = base / "task.json"
+    if root_task.is_file() and _is_task_manifest(root_task):
+        return root_task.resolve(), "single-task"
     if create_default:
         task = infer_project_task(base, task_parent=default_path.parent)
         default_path.parent.mkdir(parents=True, exist_ok=True)

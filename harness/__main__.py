@@ -11,42 +11,30 @@ from .runner import checked, history, read, run
 from .workflow import Workflow
 
 HELP_EPILOG = """三个阶段，按需进入：
-  开发阶段: harness doctor -> harness run -> harness review -> harness accept（零配置起步，可选 init / auto）
-  上线阶段: harness preflight --ref HEAD -> harness verify <run-dir> --assertions ... --samples 3
+  开发阶段: harness run [--changes] -> harness review [--provider codex|deepseek] -> harness accept
+  上线阶段: harness preflight --ref HEAD -> harness verify <run-dir> --url ... --environment ... --assertions ...
   巡检阶段: harness watch / harness schedule -> harness alerts -> harness investigate
 
-命令分组：
-  开发阶段（独立裁判与验收）:
-    doctor       检查本机运行环境、阶段状态与任务清单就绪度
-    setup        将 Developer Harness Skill 与薄指针接入多款 AI 编程工具（支持卸载/状态）
-    init         创建或自动推断任务清单（支持 --with-release / --with-schedule / --skill）
-    plan         冻结需求、输入基准及验收条件
-    run          在独立源码副本中执行验收（支持零配置直接运行）
-    status       查看当前任务进度与下一步
-    implement    应用限定范围的 Git 补丁并测试
-    review       生成风险分级审查工作单、登记结论或启动外部独立裁判
-    accept       复核当前版本、运行和审查后验收
-    history      只读查看历史运行结果
-    auto         可选内置多 Agent 闭环（规划、实现、测试、双审与复测）
-    resume       从已停止的多 Agent 任务恢复
-    jobs         查看本地多 Agent 任务和进度
+核心主路径：
+  run          零配置验收当前项目或指定任务（支持目录路径、--changes 改动门禁、--github-summary）
+  review       生成风险分级审查工作单、登记结论或启动外部独立裁判
+  accept       复核当前版本、测试与审查后验收，并自动沉淀历史业务契约
+  preflight    在指定 Git 提交独立测试并构建产物（防漏交文件）
+  verify       只读核对运行实例、构建产物及声明式业务断言
+  watch        持续巡检（默认执行一次）
 
-  上线阶段（提交构建与实例核验）:
-    preflight    在指定 Git 提交独立测试并构建产物
-    verify       只读核对运行实例、产物及通用/金丝雀业务断言
-    epic         按依赖拆分复杂需求，逐项开发与验收
-    epic-resume  从未完成的任务卡继续
-    board        查看任务进度、前置依赖和需求覆盖
+常用辅助：
+  doctor       检查本机运行环境、阶段成熟度与任务清单就绪度
+  init         生成任务清单模板（支持 --with-release / --with-schedule / --skill）
+  setup        向 7 款 AI 编程宿主安装、查看或卸载 Skill 与薄指针
+  status       查看当前任务进度与下一步
+  history      只读查看历史运行结果与统计（--stats）
+  investigate  只读调查巡检失败证据并生成根因报告
 
-  巡检阶段（持续看护与排障恢复）:
-    watch        定期巡检，默认执行一次
-    schedule     加载本地多项目 cron 巡检配置
-    alerts       查看或投递当前任务的异常告警记录
-    investigate  只读调查巡检失败证据并生成报告
-    repair       关联失败记录、应用补丁并复测
-
-  审计与复核:
-    audit        检查工作区与多 Agent 审查、复测记录是否仍一致
+进阶与运维（按需使用，运行 harness <command> --help 查看详情）：
+  流程控制: plan · implement · repair
+  多智能体与拆分: auto · resume · jobs · epic · epic-resume · board
+  巡检与审计与复核: schedule · alerts · audit
 """
 
 
@@ -81,16 +69,17 @@ def _resolve_cli_task(task_arg, action):
 def main():
     parser = argparse.ArgumentParser(
         prog="harness",
+        usage="harness [-h] [-V] <command> ...",
         description="在独立源码副本中执行项目验收",
         epilog=HELP_EPILOG,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("-V", "--version", action="version", version=f"developer-harness {__version__}")
-    commands = parser.add_subparsers(dest="action", required=True)
-    doctor_cmd = commands.add_parser("doctor", help="检查本机环境与任务清单就绪度")
+    commands = parser.add_subparsers(dest="action", required=True, metavar="<command>", help=argparse.SUPPRESS)
+    doctor_cmd = commands.add_parser("doctor")
     doctor_cmd.add_argument("--task", type=Path, help="同时检查指定任务清单的就绪状态")
     doctor_cmd.add_argument("--json", action="store_true", help="以 JSON 格式输出诊断结果")
-    setup_cmd = commands.add_parser("setup", help="向多款 AI 编程宿主安装、查看或卸载 Skill 与薄指针")
+    setup_cmd = commands.add_parser("setup")
     setup_cmd.add_argument("--host", action="append", default=[],
                            help="目标宿主（auto / all / antigravity / codex / claude / cursor / gemini / opencode / copilot），可重复指定")
     setup_cmd.add_argument("--scope", choices=["project", "global"], default="project",
@@ -103,14 +92,15 @@ def main():
     setup_cmd.add_argument("--dry-run", action="store_true", help="仅预览将写入或移除的路径，不改动磁盘")
     setup_cmd.add_argument("--force", action="store_true", help="允许覆盖已有非台账文件")
     setup_cmd.add_argument("--json", action="store_true", help="以 JSON 格式输出结果")
-    alerts = commands.add_parser("alerts", help="查看当前任务的异常与通知记录")
+    alerts = commands.add_parser("alerts")
     alerts.add_argument("task", type=Path, nargs="?", default=None)
     alerts.add_argument("--limit", type=positive_integer, default=20)
     alerts.add_argument("--deliver", action="store_true", help="向 HARNESS_WEBHOOK_URL 投递未发送的告警")
-    preflight = commands.add_parser("preflight", help="在指定 Git 提交独立测试并构建")
+    preflight = commands.add_parser("preflight")
     preflight.add_argument("task", type=Path, nargs="?", default=None)
     preflight.add_argument("--ref", default="HEAD")
-    verify = commands.add_parser("verify", help="只读核对运行环境、提交、构建产物及业务断言")
+    preflight.add_argument("--github-summary", action="store_true", help="输出 GitHub Actions Step Summary（同步保存 github-summary.md）")
+    verify = commands.add_parser("verify")
     verify.add_argument("run_dir", type=Path)
     verify.add_argument("--url", required=True)
     verify.add_argument("--environment", required=True)
@@ -118,18 +108,19 @@ def main():
     verify.add_argument("--assertions", type=Path, help="声明式业务断言 JSON 文件路径")
     verify.add_argument("--samples", type=positive_integer, default=1, help="金丝雀连续采样次数")
     verify.add_argument("--interval", type=non_negative_float, default=0.0, help="多次采样间隔秒数")
-    investigate_cmd = commands.add_parser("investigate", help="核验巡检证据并生成故障调查")
+    verify.add_argument("--github-summary", action="store_true", help="输出 GitHub Actions Step Summary（同步保存 github-summary.md）")
+    investigate_cmd = commands.add_parser("investigate")
     investigate_cmd.add_argument("run_dir", type=Path)
     investigate_cmd.add_argument("--provider", choices=["codex", "deepseek"])
     investigate_cmd.add_argument("--max-steps", type=positive_integer, default=4, help="只读调查最大步骤数")
-    schedule = commands.add_parser("schedule", help="加载本地多项目 cron 巡检配置")
+    schedule = commands.add_parser("schedule")
     schedule.add_argument("registry", type=Path)
     behavior = schedule.add_mutually_exclusive_group()
     behavior.add_argument("--once", action="store_true", help="立即执行所有启用项后退出")
     behavior.add_argument("--preview", action="store_true", help="仅显示下一次执行时间")
     schedule.add_argument("--allow-repair", action="store_true", help="允许配置中显式启用的自动修复")
     schedule.add_argument("--allow-notify", action="store_true", help="允许配置中显式启用的告警投递")
-    auto = commands.add_parser("auto", help="按需求自动规划、实现、测试、审查和复测")
+    auto = commands.add_parser("auto")
     auto.add_argument("requirement")
     source = auto.add_mutually_exclusive_group()
     source.add_argument("--project", type=Path, default=Path.cwd())
@@ -140,21 +131,21 @@ def main():
     auto.add_argument("--review-model")
     auto.add_argument("--retries", type=int, default=2, choices=range(6))
     auto.add_argument("--router", type=Path)
-    resume = commands.add_parser("resume", help="从已停止的多 Agent 任务恢复，重新检查和审查")
+    resume = commands.add_parser("resume")
     resume.add_argument("job", type=Path)
     resume.add_argument("--router", type=Path)
     resume.add_argument("--retries", type=int, choices=range(6), default=2)
     resume.add_argument("--provider", choices=["codex", "deepseek"])
     resume.add_argument("--review-provider", choices=["codex", "deepseek"])
-    epic = commands.add_parser("epic", help="将复杂需求拆成可独立验收的任务卡")
+    epic = commands.add_parser("epic")
     epic.add_argument("requirement")
     targets = epic.add_mutually_exclusive_group()
     targets.add_argument("--project", type=Path, default=Path.cwd())
     targets.add_argument("--task", type=Path)
     epic.add_argument("--plan-only", action="store_true")
-    follow = commands.add_parser("epic-resume", help="继续执行未验收的任务卡")
+    follow = commands.add_parser("epic-resume")
     follow.add_argument("root", type=Path)
-    board = commands.add_parser("board", help="查看任务进度、前置依赖和需求覆盖")
+    board = commands.add_parser("board")
     board.add_argument("root", type=Path)
     board.add_argument("view", choices=["status", "next", "trace", "lint"], default="status", nargs="?")
     for command in (epic, follow):
@@ -169,14 +160,14 @@ def main():
         command.add_argument("--token-limit", type=positive_integer, help="已知 Token 总量达到阈值后停止派发")
         command.add_argument("--deadline", type=positive_integer, help="本次模型调用时间预算（秒）")
         command.add_argument("--retry-wait", type=positive_integer, help="本次共享的限流等待预算（秒）")
-    jobs = commands.add_parser("jobs", help="查看本地多 Agent 任务和进度")
+    jobs = commands.add_parser("jobs")
     jobs.add_argument("--project", type=Path, default=Path.cwd())
     jobs.add_argument("--limit", type=positive_integer, help="只统计或显示最近 N 个任务")
     jobs.add_argument("--stats", action="store_true", help="汇总跨任务调用次数、Token 与阻塞统计")
     jobs.add_argument("--json", action="store_true", help="与 --stats 配合以 JSON 格式输出")
-    audit_cmd = commands.add_parser("audit", help="检查工作区与多 Agent 审查、复测记录是否仍一致")
+    audit_cmd = commands.add_parser("audit")
     audit_cmd.add_argument("job", type=Path)
-    init = commands.add_parser("init", help="创建可复测任务")
+    init = commands.add_parser("init")
     init.add_argument("--project", type=Path, default=Path.cwd())
     init.add_argument("--requirement", default=None)
     init.add_argument("--include", action="append", default=None)
@@ -187,15 +178,17 @@ def main():
     init.add_argument("--skill", action="store_true", help="导出可供 Coding Agent 使用的 .harness/SKILL.md")
     init.add_argument("task", type=Path, nargs="?", default=Path("tasks/harness.json"))
     init.add_argument("command", nargs="*")
-    check = commands.add_parser("run", help="执行任务")
-    check.add_argument("task", type=Path, nargs="?", default=None)
+    check = commands.add_parser("run")
+    check.add_argument("task", type=Path, nargs="?", default=None, help="任务清单路径或项目目录（省略时自动推断当前目录）")
     check.add_argument("--ref", help="从 Git 提交导出源码，默认使用工作区")
-    show = commands.add_parser("history", help="只读查看历史结果")
+    check.add_argument("--changes", action="store_true", help="同步扫描当前未推送/未提交 Git 改动的门禁风险与受影响调用方")
+    check.add_argument("--github-summary", action="store_true", help="输出 GitHub Actions Step Summary（同步保存 github-summary.md）")
+    show = commands.add_parser("history")
     show.add_argument("task", type=Path, nargs="?", default=None)
     show.add_argument("--limit", type=positive_integer, help="只显示最近 N 次运行")
     show.add_argument("--stats", action="store_true", help="汇总该任务历史通过率、拦截率、耗时与审查阻断")
     show.add_argument("--json", action="store_true", help="与 --stats 配合以 JSON 格式输出")
-    for name, help_text in [
+    for name, desc_text in [
         ("plan", "冻结需求、输入基准及验收条件"),
         ("status", "检查当前进度与下一步"),
         ("implement", "应用限定范围的 Git 补丁并测试"),
@@ -204,7 +197,7 @@ def main():
         ("watch", "定期巡检，默认执行一次"),
         ("repair", "关联失败记录、应用补丁并复测"),
     ]:
-        action = commands.add_parser(name, help=help_text)
+        action = commands.add_parser(name, description=desc_text)
         if name in {"implement", "repair"}:
             action.add_argument("task", type=Path)
             action.add_argument("patch", type=Path)
@@ -265,6 +258,9 @@ def main():
             from .release import preflight
             path, _ = _resolve_cli_task(args.task, args.action)
             row, out = preflight(path, args.ref)
+            if args.github_summary or os.environ.get("HARNESS_GITHUB_SUMMARY") == "1":
+                from .summary import render_github_summary, write_github_summary
+                write_github_summary(render_github_summary(row, out, kind="preflight"), out=out)
             print(row["status"], row["detail"], out / "preflight.md")
             return int(row["status"] != "BUILT")
         if args.action == "verify":
@@ -276,6 +272,9 @@ def main():
                 args.run_dir.resolve(), args.url, args.environment, args.document,
                 assertions=assertions, samples=args.samples, interval=args.interval,
             )
+            if args.github_summary or os.environ.get("HARNESS_GITHUB_SUMMARY") == "1":
+                from .summary import render_github_summary, write_github_summary
+                write_github_summary(render_github_summary(row, out, kind="verify"), out=out)
             print(row["status"], row["detail"], out / "report.md")
             return int(row["status"] != "PASS")
         if args.action == "investigate":
@@ -450,7 +449,10 @@ def main():
                 flow = Workflow(path)
                 if not (flow.folder / "plan.md").exists():
                     flow.plan()
-            result, out = run(path, args.ref)
+            result, out = run(path, args.ref, scan_changes=bool(getattr(args, "changes", False)))
+            if getattr(args, "github_summary", False) or os.environ.get("HARNESS_GITHUB_SUMMARY") == "1":
+                from .summary import render_github_summary, write_github_summary
+                write_github_summary(render_github_summary(result, out, kind="run"), out=out)
             print(result["status"], result["detail"])
             print(out / "report.md")
             return 0 if result["status"] == "PASS" else 1

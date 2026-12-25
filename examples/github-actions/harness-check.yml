@@ -1,0 +1,32 @@
+# Copy this file to `.github/workflows/harness-check.yml` in your repository.
+# Runs Developer Harness in isolated snapshots and publishes the Requirement
+# Acceptance Matrix & Living Business Contracts directly to GitHub Step Summary.
+
+name: Developer Harness Check
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  harness:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Developer Harness
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "git+https://github.com/ClayExc/Developer-Harness.git@v1.0.1"
+
+      - name: Run isolated verification & write GitHub Summary
+        run: |
+          # Replace `tasks/dev.json` with your task file, or omit it for zero-config auto-detection.
+          harness run --changes --github-summary
