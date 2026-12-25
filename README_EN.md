@@ -7,7 +7,7 @@
 
 [中文](README.md) · **English**
 
-**Did this change actually satisfy the requirement—and did it break anything already accepted?**
+**Verify AI-written changes with real evidence: every new requirement checked, previously accepted behavior kept intact.**
 
 **Developer Harness** is a zero-dependency (Python 3.12+ stdlib) **independent referee, requirement acceptance matrix, and living business contract watchdog** for AI-assisted development. Keep coding with your preferred AI coding agent (Codex, Claude Code, Cursor, Antigravity, etc.); Developer Harness binds requirement criteria, real diffs, isolated test runs, and runtime checks into verifiable evidence across three independent stages: **Development**, **Release**, and **Ops**.
 
