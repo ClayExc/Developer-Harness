@@ -88,13 +88,13 @@ harness review
 
 ## 三阶段架构与命令入口
 
-三个阶段相互解耦，可按项目实际需要独立启用并复用现有测试与发布脚本：
+三个阶段相互解耦，按项目形态独立启用并复用现有测试与发布脚本（个人本地研发默认只用**开发阶段**；常驻运行服务按需叠加**上线阶段**与**巡检阶段**）：
 
-| 阶段 | 验证目标 | 主路径命令 | 渐进配置入口 |
-|---|---|---|---|
-| **开发阶段** | 源码隔离测试、差异门禁、需求验收与独立评审 | `harness doctor` → `harness run` → `harness review [--provider codex]` → `harness accept`（可选 `auto`） | 零配置运行，或 `harness init tasks/dev.json` 固化任务契约 |
-| **上线阶段** | Git 提交一致性、构建产物指纹与运行实例核验 | `harness preflight --ref HEAD` → `harness verify <run-dir> --assertions ... --samples 3`（可选 `epic` / `board`） | `harness init tasks/release.json --with-release` |
-| **巡检阶段** | 定时业务探活、告警收敛与只读多步故障取证 | `harness watch` / `harness schedule` → `harness alerts` → `harness investigate` → `harness repair` | `harness init tasks/ops.json --with-schedule` |
+| 阶段 | 适用场景 | 验证目标 | 主路径命令 | 渐进配置入口 |
+|---|---|---|---|---|
+| **开发阶段** | 个人与团队日常研发（默认入口） | 源码隔离测试、差异门禁、需求验收与独立评审 | `harness doctor` → `harness run [--changes]` → `harness review [--provider codex]` → `harness accept` | 零配置运行，或 `harness init tasks/dev.json` 固化任务契约 |
+| **上线阶段** | 发版交付与版本对账 | Git 提交一致性、构建产物指纹与运行实例核验 | `harness preflight --ref HEAD` → `harness verify <run-dir> --assertions ... --samples 3` | `harness init tasks/release.json --with-release` |
+| **巡检阶段** | 7×24 常驻线上/企业生产服务 | 定时业务探活、告警收敛与只读多步故障取证 | `harness watch` / `harness schedule` → `harness alerts` → `harness investigate` → `harness repair` | `harness init tasks/ops.json --with-schedule` |
 
 ### 多宿主 Skill 集成
 
@@ -114,7 +114,7 @@ harness setup --uninstall --scope project          # 按 SHA-256 台账安全卸
 - **差异重建、大 Diff 分块与静态安全门禁（`diffing.py` / `guard.py`）**：按 `change.patch` → 计划基线快照 `baseline-files/` → `Git HEAD` 优先级重建统一差异（`review.patch`），跨轮修复时额外生成增量差异（`incremental.patch`），`run --changes` 支持一键扫描未推送与未提交改动。大 Diff 按文件风险优先级打包并执行有界分块审查（最多 3 轮），超出窗口的代码文件显式输出 `PARTIAL_DIFF` 并禁止自动批准，杜绝静默截断。
 - **需求验收矩阵与活契约（`acceptance.py`）**：将结构化 `acceptance` 条目硬绑定至 JUnit XML、`unittest -v` / `pytest -v` 执行结果、声明式业务断言与源码快照文件清单，区分 `PASS` / `FAILED` / `UNVERIFIED`；已验收条目持久化至 `.harness/contracts.json` 参与后续变更回归校验。
 - **跨语言静态上下文装配与跨轮评审收敛（`context.py` / `convergence.py`）**：零依赖支持 Python AST 及 TypeScript/JavaScript、Go、Rust 轻量导入/调用方/关联测试解析，结合项目规范与历史失败/阻塞记录按角色装配有界上下文。`review --provider codex|deepseek` 并发执行验证缺口与边界条件双视角独立审查，并通过持久化台账（`reviews.json`）校验原角色提交的当前文件逐字代码片段后方可关闭历史阻塞。
-- **内置多 Agent 编排与零依赖任务树（`agents.py` / `modules.py` / `tickets.py` / `epic.py`）**：支持 `harness auto` / `resume`（DAG 拓扑调度、文件读写冲突检测、代码与上下文指纹断点复用、跨调用 Token/次数/超时预算与显式限流切换）及纯标准库实现的 `harness epic` / `board` / `epic-resume` 依赖任务树。
+- **内置多 Agent 编排与零依赖任务树（Opt-in 可选实验层：`agents.py` / `modules.py` / `tickets.py` / `epic.py`）**：默认主路径推荐由外部强 Coding Agent 编码、Harness 担任独立裁判；如需端到端无人值守演示或参考实现，可按需启用 `harness auto` / `resume`（DAG 拓扑调度、读写冲突检测、指纹断点复用与预算管理）及纯标准库任务树 `harness epic` / `board` / `epic-resume`。
 - **发布一致性核验与只读故障取证（`release.py` / `evidence.py` / `alerts.py` / `investigation.py`）**：`preflight --ref HEAD` 在隔离 Git 提交副本中测试并构建产物、记录 SHA-256 摘要；`verify` 核对实例环境、提交号、产物指纹及声明式多采样 Canary 断言；`watch` / `schedule` / `alerts` 维护本地 SQLite 告警状态机与 `harness.check.result` Webhook 投递；`investigate` 通过 6 个受限只读工具执行有界多步 JSON Tool Calling，强制防重复调用、输出截断与 `tool:N` 证据引用校验。
 - **跨运行指标统计（`metrics.py`）**：`harness history [task] --stats [--json]` 与 `harness jobs --stats [--json]` 只读汇总历史通过率、拦截率、耗时、Guard 阻断与 Token 消耗。
 

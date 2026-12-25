@@ -66,11 +66,13 @@ harness setup --host all --scope project --pointer
 
 ## Three Decoupled Stages
 
-| Stage | Verification Target | Primary Commands |
-|---|---|---|
-| **Development** | Isolated snapshot tests, diff guardrails, requirement acceptance, dual review | `harness doctor` → `harness run` → `harness review [--provider codex\|deepseek]` → `harness accept` (optional `auto` / `epic`) |
-| **Release** | Git commit integrity, SHA-256 artifact digests, live instance & Canary assertions | `harness preflight --ref HEAD` → `harness verify <run-dir> --assertions rules.json --samples 3` |
-| **Ops** | Scheduled health checks, SQLite alert state machine, bounded read-only forensics | `harness watch` / `harness schedule` → `harness alerts` → `harness investigate <run-dir>` → `harness repair` |
+Stages are independent and opt-in by workload (personal local development defaults to **Development**; always-on production services layer **Release** and **Ops**):
+
+| Stage | Target Workload | Verification Target | Primary Commands |
+|---|---|---|---|
+| **Development** | Daily personal & team coding (default) | Isolated snapshot tests, diff guardrails, requirement acceptance, dual review | `harness doctor` → `harness run [--changes]` → `harness review [--provider codex\|deepseek]` → `harness accept` |
+| **Release** | Versioned artifact & deploy verification | Git commit integrity, SHA-256 artifact digests, live instance & Canary assertions | `harness preflight --ref HEAD` → `harness verify <run-dir> --assertions rules.json --samples 3` |
+| **Ops** | 24×7 always-on & enterprise services | Scheduled health checks, SQLite alert state machine, bounded read-only forensics | `harness watch` / `harness schedule` → `harness alerts` → `harness investigate <run-dir>` → `harness repair` |
 
 ---
 
@@ -79,7 +81,7 @@ harness setup --host all --scope project --pointer
 - **Diff Reconstruction, Chunked Review & Static Guardrails (`diffing.py`, `guard.py`)**: Reconstructs verified unified diffs (`review.patch`, `incremental.patch`, and unpushed+uncommitted `--changes` diffs), enforces secret/credential blocking and `readonly_files` protection, prioritizes high-risk code files over lockfiles/docs, runs bounded multi-chunk review on large diffs, and blocks silent auto-approval (`PARTIAL_DIFF`) when code files exceed the review window.
 - **Polyglot Static Context & Cross-Round Convergence (`context.py`, `convergence.py`)**: Zero-dependency Python AST plus TypeScript/JavaScript, Go, and Rust import/caller/test graph discovery, paired with `reviews.json` verbatim-snippet closure for prior blockers.
 - **GitHub Actions Step Summary & Deterministic Benchmark (`summary.py`, `benchmarks/run_benchmark.py`)**: Publishes Requirement Acceptance Matrices and Living Contract tables directly to `$GITHUB_STEP_SUMMARY` ([workflow template](examples/github-actions/harness-check.yml)), backed by a reproducible 10-case offline benchmark ([benchmarks/README.md](benchmarks/README.md): 9/9 defects caught vs 0/9 naive checks, 0 false positives).
-- **Optional Multi-Agent DAG & Stdlib Ticket Engine (`agents.py`, `modules.py`, `tickets.py`, `epic.py`)**: Supports DAG-scheduled parallel module edits with read/write conflict detection, fingerprint-verified resume, shared call/token/timeout budgets, and a zero-dependency in-process ticket tree (`epic` / `board`).
+- **Built-in Multi-Agent DAG & Stdlib Ticket Engine (Opt-in Experimental Layer: `agents.py`, `modules.py`, `tickets.py`, `epic.py`)**: The primary path pairs external coding agents with Harness as an independent referee; optional `auto` / `resume` / `epic` / `board` commands remain available as an opt-in reference orchestrator with DAG conflict checks, fingerprint resume, and shared call/token/timeout budgets.
 - **Release Verification & Bounded Forensics (`release.py`, `evidence.py`, `alerts.py`, `investigation.py`)**: Verifies clean Git commit builds, artifact SHA-256 digests, declarative multi-sample Canary assertions, local SQLite alert deduplication (`harness.check.result`), and 6-tool read-only JSON tool calling with duplicate-call guards, output truncation, and `tool:N` citation enforcement.
 - **Cross-Run Metrics (`metrics.py`)**: `harness history --stats` and `harness jobs --stats` summarize pass/interception rates, latency, guard blocks, and token usage.
 
