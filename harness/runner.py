@@ -295,6 +295,10 @@ def run(path, ref=None, *, phase="run", scan_changes=False):
             status = "DEGRADED" if any("{observation}" in arg for arg in task["command"]) else "COMMAND_FAILED"
             detail = f"破坏历史已验收业务契约（失败 {contracts_summary['failed']} 项）"
             result.update(status=status, detail=detail)
+        elif status == "PASS" and contracts_summary["unverified"]:
+            status = "INCOMPLETE"
+            detail = f"历史已验收业务契约缺少验证证据（未验证 {contracts_summary['unverified']} 项，未判为回归）"
+            result.update(status=status, detail=detail)
     result["check"] = response(status, detail, monotonic() - start)
     if status != "PASS":
         result["failure_id"] = fingerprint(failure_identity(out, result))

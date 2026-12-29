@@ -9,6 +9,7 @@ from tempfile import TemporaryDirectory
 
 from . import context as ctx_engine
 from . import guard
+from . import recovery
 from .coordination import Round, load_coordinator
 from .convergence import ReviewLedger
 from .audit import bind
@@ -136,17 +137,46 @@ class Team:
         self.provider = provider
         self.reviewer = reviewer or provider
 
-    def ask(self, role, prompt, tag):
+    def ask(self, role, prompt, tag, *, validate=None, format_retries=1, finish_on_ok=True):
         print(f"[{tag}] {role}", flush=True)
         self.round.start(role)
         model = self.reviewer if role in {"reviewer", "edge"} else self.provider
-        reply = self.cached[role] if role in self.cached else model(role, prompt)
+        from_cache = role in self.cached
+        active_prompt = prompt
+        attempts_left = 0 if from_cache else max(0, int(format_retries))
+        while True:
+            try:
+                reply = self.cached[role] if from_cache else model(role, active_prompt)
+                if validate is not None:
+                    validate(reply)
+                break
+            except (json.JSONDecodeError, recovery.RecoveryStop) as exc:
+                is_format = isinstance(exc, json.JSONDecodeError) or exc.kind == "format_error"
+                if is_format and attempts_left > 0:
+                    attempts_left -= 1
+                    active_prompt = (
+                        prompt
+                        + f"\nPrevious response failed format/contract check ({exc}). "
+                        "Return a single valid JSON object matching the required schema."
+                    )
+                    continue
+                err_file = f"{tag}-{role}-error.json"
+                save(self.root / err_file, {"role": role, "error": str(exc)})
+                self.round.finish(role, err_file, str(exc))
+                if isinstance(exc, json.JSONDecodeError):
+                    raise recovery.RecoveryStop(f"{role} 返回了无效 JSON: {exc}", kind="format_error", stage=role) from exc
+                raise
+            except Exception as exc:
+                err_file = f"{tag}-{role}-error.json"
+                save(self.root / err_file, {"role": role, "error": str(exc)})
+                self.round.finish(role, err_file, str(exc))
+                raise
         save(self.root / f"{tag}-{role}.json", reply)
-        if role not in {"reviewer", "edge"}:
+        if finish_on_ok and role not in {"reviewer", "edge"}:
             self.round.finish(role, f"{tag}-{role}.json")
         return reply
 
-    def develop(self, task, work, modules, request):
+    def develop(self, task, work, modules, request, *, repo=None, manifest=(), allow_context_supplement=True):
         self.round.start("developer")
         board = Board(self.root, modules, self.resume)
         with TemporaryDirectory(prefix="harness-modules-") as tmp:
@@ -162,8 +192,57 @@ class Team:
                         + "\nEdit ONLY these paths: " + json.dumps(row["file_scope"])
                         + "\nCurrent files including completed dependencies: " + files + "\n" + EDIT_FORMAT)
 
-            reply = board.execute(self.provider, prompt_for,
-                                  lambda edits: edit(integrated, task, edits, False))
+            def supplement_for(row, blocked):
+                key = row["task_id"]
+                already = set(row["reads"] + row["file_scope"])
+                for dep in row["ancestors"]:
+                    already.update(modules[dep].get("changed") or ())
+                parallel_writes = [
+                    p for other_id, other in modules.items()
+                    if other_id != key and other_id not in row["ancestors"]
+                    for p in other["file_scope"]
+                ]
+                res = recovery.resolve_context_requests(
+                    blocked["requests"],
+                    work=integrated,
+                    repo=repo or work,
+                    manifest=manifest,
+                    already_provided=sorted(already),
+                    parallel_writes=parallel_writes,
+                )
+                save(self.root / f"module-{key}-supplement.json", {
+                    "module": key, "blocked": blocked,
+                    "resolved": sorted(res["resolved"]), "rejected": res["rejected"],
+                    "skipped_already": res["skipped_already"],
+                })
+                if not res["ok"]:
+                    kind = res["rejected"][0]["category"] if res["rejected"] else "missing_context"
+                    raise recovery.RecoveryStop(
+                        recovery.format_blocked_message(f"developer/{key}", blocked, res),
+                        kind=kind,
+                        stage=f"developer/{key}",
+                        affected_requirements=blocked["affected_requirements"],
+                        requests=blocked["requests"],
+                        evidence=blocked["evidence"],
+                    )
+                base_prompt = prompt_for(row)
+                extra_json = json.dumps(res["resolved"], ensure_ascii=False)
+                return (
+                    base_prompt
+                    + "\nRead-only supplemented context (DO NOT edit these files; write scope remains unchanged): "
+                    + extra_json
+                )
+
+            try:
+                reply = board.execute(
+                    self.provider,
+                    prompt_for,
+                    lambda edits: edit(integrated, task, edits, False),
+                    supplement_for=supplement_for if allow_context_supplement else None,
+                )
+            except Exception as exc:
+                self.round.finish("developer", "modules.json", str(exc))
+                raise
         save(self.root / "01-developer.json", reply)
         self.round.finish("developer", "modules.json")
         return reply
@@ -206,7 +285,7 @@ class Team:
             return False, "\n".join(f"{k}: {item['reason']}" for k, item in pending.items())
         return True, "\n".join(role + " " + data["note"] for role, (_, data) in decisions.items())
 
-    def build(self, flow, work, attempts):
+    def build(self, flow, work, attempts, *, allow_context_supplement=True, allow_replan=False):
         task = flow.task
         initial = {}
         commits = revisions(task, flow.repo)
@@ -233,31 +312,74 @@ class Team:
         )
         dev_ctx_md = ctx_engine.format_context_markdown(dev_ctx)
         planner_hints = f"{dev_ctx_md}\n" if dev_ctx_md else ""
-        plan = self.ask("planner", request + f"Files: {manifest}\n" + planner_hints +
-                        'Decompose into coding and independent testing tasks. Output JSON '
-                        '{"steps":["..."],"acceptance":["..."],"files":["existing paths needed for coding and testing"],'
-                        '"modules":[{"id":"core","description":"...","reads":[],"writes":["exact/path.py"],'
-                        '"depends_on":[]}]}. '
-                        "Use modules=[] for a single production file. For changes to multiple production files, "
-                        "split by file ownership into up to 12 modules with IDs matching [a-z][a-z0-9_-]*. "
-                        "Specify exact project-relative paths. Never assign tests to modules. Each module sees only "
-                        "its reads, writes and completed dependencies. Include dependencies for any overlapping "
-                        "reads/writes. New files belong in writes, not files. "
-                        "Select relevant text files only, including examples of tests. Specify exact public interface "
-                        "and expected edge cases for both workers. Tests must be in a NEW test file. "
-                        "Use the language of the requirement.", "00")
-        for key in ("steps", "acceptance", "files"):
-            if not isinstance(plan.get(key), list) or not plan[key] or not all(
-                    isinstance(v, str) and v.strip() for v in plan[key]):
-                raise ValueError(f"计划缺少 {key}")
-        if not set(plan["files"]) <= set(manifest):
-            raise ValueError("计划引用了不存在的源文件")
-        modules = parse_modules(plan, task, manifest, self.coordinator)
-        if commits and not modules:
-            raise ValueError("跨仓库开发必须声明模块依赖")
+        planner_prompt = (
+            request + f"Files: {manifest}\n" + planner_hints +
+            'Decompose into coding and independent testing tasks. Output JSON '
+            '{"steps":["..."],"acceptance":["..."],"files":["existing paths needed for coding and testing"],'
+            '"modules":[{"id":"core","description":"...","reads":[],"writes":["exact/path.py"],'
+            '"depends_on":[]}]}. '
+            "Use modules=[] for a single production file. For changes to multiple production files, "
+            "split by file ownership into up to 12 modules with IDs matching [a-z][a-z0-9_-]*. "
+            "Specify exact project-relative paths. Never assign tests to modules. Each module sees only "
+            "its reads, writes and completed dependencies. Include dependencies for any overlapping "
+            "reads/writes. New files belong in writes, not files. "
+            "Select relevant text files only, including examples of tests. Specify exact public interface "
+            "and expected edge cases for both workers. Tests must be in a NEW test file. "
+            "Use the language of the requirement."
+        )
+
+        def _validate_plan(candidate_plan):
+            outcome = recovery.inspect_worker_reply("planner", candidate_plan)
+            if outcome["kind"] == "blocked":
+                raise recovery.RecoveryStop(
+                    recovery.format_blocked_message("planner", outcome),
+                    kind=outcome["reason"],
+                    stage="planner",
+                    affected_requirements=outcome["affected_requirements"],
+                    requests=outcome["requests"],
+                    evidence=outcome["evidence"],
+                )
+            if not set(candidate_plan["files"]) <= set(manifest):
+                raise recovery.RecoveryStop("计划引用了不存在的源文件", kind="plan_invalid", stage="planner")
+            try:
+                parsed = parse_modules(candidate_plan, task, manifest, self.coordinator)
+            except ValueError as exc:
+                raise recovery.RecoveryStop(str(exc), kind="plan_invalid", stage="planner") from exc
+            if commits and not parsed:
+                raise recovery.RecoveryStop("跨仓库开发必须声明模块依赖", kind="plan_invalid", stage="planner")
+            mod_scope = {p for row in parsed.values() for p in row["file_scope"]}
+            if any(is_test(Path(name)) for name in mod_scope):
+                raise recovery.RecoveryStop("模块不能写入测试文件", kind="plan_invalid", stage="planner")
+            return parsed
+
+        plan = self.ask("planner", planner_prompt, "00",
+                        validate=lambda data: recovery.inspect_worker_reply("planner", data),
+                        finish_on_ok=False)
+        try:
+            modules = _validate_plan(plan)
+        except recovery.RecoveryStop as exc:
+            if exc.kind == "plan_invalid" and allow_replan and "planner" not in self.cached:
+                replan_prompt = (
+                    planner_prompt
+                    + f"\nPrevious plan failed validation: {exc}. "
+                    "Fix the dependency cycle, file conflict, or invalid path while preserving all requirements."
+                )
+                plan = self.provider("planner", replan_prompt)
+                try:
+                    modules = _validate_plan(plan)
+                except recovery.RecoveryStop as exc2:
+                    (self.root / "00-planner.json").unlink(missing_ok=True)
+                    save(self.root / "00-planner-error.json", {"error": str(exc2), "kind": exc2.kind})
+                    self.round.finish("planner", "00-planner-error.json", str(exc2))
+                    raise
+                save(self.root / "00-planner.json", plan)
+            else:
+                (self.root / "00-planner.json").unlink(missing_ok=True)
+                save(self.root / "00-planner-error.json", {"error": str(exc), "kind": exc.kind})
+                self.round.finish("planner", "00-planner-error.json", str(exc))
+                raise
+        self.round.finish("planner", "00-planner.json")
         scope = {p for row in modules.values() for p in row["file_scope"]}
-        if any(is_test(Path(name)) for name in scope):
-            raise ValueError("模块不能写入测试文件")
         with (flow.folder / "plan.md").open("a", encoding="utf8") as file:
             file.write("\n## 自动拆解\n\n" + "\n".join(f"- {item}" for item in plan["steps"]))
             file.write("\n\n## 验收要求\n\n" + "\n".join(
@@ -269,14 +391,107 @@ class Team:
         git(work, "init", "-q")
         git(work, "add", "-f", ".")
         tree = git(work, "write-tree").decode().strip()
+
+        def _run_single_developer():
+            dev_prompt = prompt + "\nImplement production code only. " + EDIT_FORMAT
+            reply = self.ask(
+                "developer",
+                dev_prompt,
+                "01",
+                validate=lambda data: recovery.inspect_worker_reply("developer", data),
+                finish_on_ok=False,
+            )
+            outcome = recovery.inspect_worker_reply("developer", reply)
+            if outcome["kind"] == "blocked":
+                if outcome["reason"] == "missing_context" and allow_context_supplement:
+                    res = recovery.resolve_context_requests(
+                        outcome["requests"],
+                        work=work,
+                        repo=flow.repo,
+                        manifest=manifest,
+                        already_provided=names,
+                    )
+                    save(self.root / "01-developer-supplement.json", {
+                        "blocked": outcome,
+                        "resolved": sorted(res["resolved"]),
+                        "rejected": res["rejected"],
+                        "skipped_already": res["skipped_already"],
+                    })
+                    if not res["ok"]:
+                        (self.root / "01-developer.json").unlink(missing_ok=True)
+                        kind = res["rejected"][0]["category"] if res["rejected"] else "missing_context"
+                        msg = recovery.format_blocked_message("developer", outcome, res)
+                        self.round.finish("developer", "01-developer-supplement.json", msg)
+                        raise recovery.RecoveryStop(
+                            msg, kind=kind, stage="developer",
+                            affected_requirements=outcome["affected_requirements"],
+                            requests=outcome["requests"], evidence=outcome["evidence"],
+                        )
+                    sup_prompt = (
+                        dev_prompt
+                        + "\nRead-only supplemented context (DO NOT edit these files unless within allowed scope): "
+                        + json.dumps(res["resolved"], ensure_ascii=False)
+                    )
+                    reply = self.provider("developer", sup_prompt)
+                    outcome2 = recovery.inspect_worker_reply("developer", reply)
+                    if outcome2["kind"] == "blocked":
+                        (self.root / "01-developer.json").unlink(missing_ok=True)
+                        msg = recovery.format_blocked_message("developer", outcome2)
+                        self.round.finish("developer", "01-developer-supplement.json", msg)
+                        raise recovery.RecoveryStop(
+                            msg, kind=outcome2["reason"], stage="developer",
+                            affected_requirements=outcome2["affected_requirements"],
+                            requests=outcome2["requests"], evidence=outcome2["evidence"],
+                        )
+                    save(self.root / "01-developer.json", reply)
+                else:
+                    (self.root / "01-developer.json").unlink(missing_ok=True)
+                    msg = recovery.format_blocked_message("developer", outcome)
+                    save(self.root / "01-developer-blocked.json", outcome)
+                    self.round.finish("developer", "01-developer-blocked.json", msg)
+                    raise recovery.RecoveryStop(
+                        msg, kind=outcome["reason"], stage="developer",
+                        affected_requirements=outcome["affected_requirements"],
+                        requests=outcome["requests"], evidence=outcome["evidence"],
+                    )
+            self.round.finish("developer", "01-developer.json")
+            return reply
+
+        def _run_initial_tester():
+            qa_prompt = (
+                prompt + "\nWrite independent regression tests in a NEW discoverable test file only. "
+                "No mocks of the behavior under test. Do not edit any existing test. " + EDIT_FORMAT
+            )
+            reply = self.ask(
+                "tester",
+                qa_prompt,
+                "01",
+                validate=lambda data: recovery.inspect_worker_reply("tester", data),
+                finish_on_ok=False,
+            )
+            outcome = recovery.inspect_worker_reply("tester", reply)
+            if outcome["kind"] == "blocked":
+                (self.root / "01-tester.json").unlink(missing_ok=True)
+                msg = recovery.format_blocked_message("tester", outcome)
+                save(self.root / "01-tester-blocked.json", outcome)
+                self.round.finish("tester", "01-tester-blocked.json", msg)
+                raise recovery.RecoveryStop(
+                    msg, kind=outcome["reason"], stage="tester",
+                    affected_requirements=outcome["affected_requirements"],
+                    requests=outcome["requests"], evidence=outcome["evidence"],
+                )
+            self.round.finish("tester", "01-tester.json")
+            return reply
+
         with ThreadPoolExecutor(max_workers=2) as pool:
             if modules:
-                dev = pool.submit(self.develop, task, work, modules, request)
+                dev = pool.submit(
+                    self.develop, task, work, modules, request,
+                    repo=flow.repo, manifest=manifest, allow_context_supplement=allow_context_supplement,
+                )
             else:
-                dev = pool.submit(self.ask, "developer", prompt + "\nImplement production code only. " + EDIT_FORMAT, "01")
-            qa = pool.submit(self.ask, "tester", prompt + "\nWrite independent regression tests in a NEW "
-                             "discoverable test file only. No mocks of the behavior under test. "
-                             "Do not edit any existing test. " + EDIT_FORMAT, "01")
+                dev = pool.submit(_run_single_developer)
+            qa = pool.submit(_run_initial_tester)
             code, tests = dev.result(), qa.result()
         replay = recover_candidate(self.resume, initial["files"]) if self.cached.get("tester") else None
         if replay:
@@ -288,27 +503,81 @@ class Team:
         test_paths = edit(work, task, tests.get("edits"), True)
         names.extend(test_paths)
         red, _ = run(candidate, phase="regression-before")
+        if red["status"] == "COMMAND_FAILED":
+            red_verdict = "target_red"
+        elif red["status"] == "PASS":
+            red_verdict = "already_passed"
+        else:
+            red_verdict = "env_blocked"
         feedback = ""
         self.need_tests = False
         last_count = baseline.get("tests_ran") or 0
+        seen_fix_signatures: set[str] = set()
         for i in range(attempts + 1):
             tag = f"{i + 1:02d}"
             if i:
                 self.round = Round(self.root, i+1, task["requirement"], self.coordinator, self.need_tests)
                 fix_prompt = request + "\nCurrent files: " + context(work, names) + "\nEvidence:\n" + feedback
                 with ThreadPoolExecutor(max_workers=2) as pool:
-                    fix = pool.submit(self.ask, "fixer", fix_prompt +
-                        "\nFix production code only. Never edit tests. Return empty edits if only tests are needed. "
-                        + EDIT_FORMAT, tag)
+                    fix = pool.submit(
+                        self.ask,
+                        "fixer",
+                        fix_prompt + "\nFix production code only. Never edit tests. Return empty edits if only tests are needed. " + EDIT_FORMAT,
+                        tag,
+                        validate=lambda data: recovery.inspect_worker_reply("fixer", data, allow_empty_edits=self.need_tests),
+                        finish_on_ok=False,
+                    )
                     if self.need_tests:
-                        qa = pool.submit(self.ask, "supplement", fix_prompt +
-                            f"\nAdd missing regression tests. Append only to {test_paths} by replacing a unique "
+                        qa = pool.submit(
+                            self.ask,
+                            "supplement",
+                            fix_prompt + f"\nAdd missing regression tests. Append only to {test_paths} by replacing a unique "
                             "trailing substring with itself followed by new tests. Preserve ALL original text. "
-                            "Alternatively add a NEW discoverable test file within scope. " + EDIT_FORMAT, tag)
-                        extra = edit(work, task, qa.result().get("edits"), True, test_paths)
+                            "Alternatively add a NEW discoverable test file within scope. " + EDIT_FORMAT,
+                            tag,
+                            validate=lambda data: recovery.inspect_worker_reply("supplement", data),
+                            finish_on_ok=False,
+                        )
+                        sup_reply = qa.result()
+                        sup_out = recovery.inspect_worker_reply("supplement", sup_reply)
+                        if sup_out["kind"] == "blocked":
+                            msg = recovery.format_blocked_message("supplement", sup_out)
+                            self.round.finish("supplement", f"{tag}-supplement.json", msg)
+                            raise recovery.RecoveryStop(
+                                msg, kind=sup_out["reason"], stage="supplement",
+                                affected_requirements=sup_out["affected_requirements"],
+                                requests=sup_out["requests"], evidence=sup_out["evidence"],
+                            )
+                        try:
+                            extra = edit(work, task, sup_reply.get("edits"), True, test_paths)
+                        except ValueError as exc:
+                            self.round.finish("supplement", f"{tag}-supplement.json", str(exc))
+                            raise recovery.RecoveryStop(str(exc), kind="scope_violation", stage="supplement") from exc
+                        self.round.finish("supplement", f"{tag}-supplement.json")
                         names = list(dict.fromkeys(names + extra))
                         test_paths = list(dict.fromkeys(test_paths + extra))
                     code = fix.result()
+                fix_out = recovery.inspect_worker_reply("fixer", code, allow_empty_edits=self.need_tests)
+                if fix_out["kind"] == "blocked":
+                    msg = recovery.format_blocked_message("fixer", fix_out)
+                    self.round.finish("fixer", f"{tag}-fixer.json", msg)
+                    raise recovery.RecoveryStop(
+                        msg, kind=fix_out["reason"], stage="fixer",
+                        affected_requirements=fix_out["affected_requirements"],
+                        requests=fix_out["requests"], evidence=fix_out["evidence"],
+                    )
+                self.round.finish("fixer", f"{tag}-fixer.json")
+                edits_fp = fingerprint(code.get("edits"))
+                fix_sig = fingerprint({"edits": code.get("edits"), "feedback": feedback[:400]})
+                if fix_sig in seen_fix_signatures or (not self.need_tests and edits_fp in seen_fix_signatures):
+                    raise recovery.RecoveryStop(
+                        "修复角色连续返回相同无效改动，无进展，已停止重试（工作区未写入）",
+                        kind="no_progress",
+                        stage="fixer",
+                    )
+                seen_fix_signatures.add(fix_sig)
+                if not self.need_tests:
+                    seen_fix_signatures.add(edits_fp)
             self.round.start("test")
             try:
                 if modules and any(e.get("path") not in scope for e in code.get("edits", [])):
@@ -338,7 +607,11 @@ class Team:
             if result["status"] != "PASS":
                 self.round.finish("test", str(out.relative_to(self.root)), result["detail"])
                 if result["status"] in {"INCOMPLETE", "VERSION_MISMATCH", "MISSING_FILES"}:
-                    raise ValueError(f"检查未取得有效证据，不派发代码修复。{result['detail']}")
+                    raise recovery.RecoveryStop(
+                        f"检查未取得有效证据，不派发代码修复。{result['detail']}",
+                        kind="evidence_incomplete",
+                        stage="test",
+                    )
                 feedback = evidence
                 continue
             missed = []
@@ -354,7 +627,7 @@ class Team:
                 self.round.finish("test", str(out.relative_to(self.root)), feedback)
                 continue
             evidence += f"\nBaseline: {baseline['status']} ({baseline.get('tests_ran')}); " \
-                        f"before production edits with new tests: {red['status']}."
+                        f"before production edits with new tests: {red['status']} (classification={red_verdict})."
             evidence += (f"\nWorkspace Git base: {initial.get('commit') or 'uncommitted'}. "
                          f"Baseline manifest: {fingerprint(initial['files'])}. "
                          f"Candidate manifest: {fingerprint(result['files'])}. "
@@ -402,40 +675,87 @@ class Team:
             self.receipt = bind(self.root, tag, out)
             current, missing = snapshot(task, flow.repo)
             if missing or current["files"] != initial["files"] or current.get("revisions", {}) != commits:
-                raise ValueError("工作区已变化，未写入自动改动")
+                raise recovery.RecoveryStop("工作区已变化，未写入自动改动", kind="workspace_drift", stage="retest")
             print(f"[{tag}] apply + retest", flush=True)
-            final, report = flow.patch(patch)
+            recovery.write_apply_journal(
+                self.root,
+                tag=tag,
+                patch_path=patch,
+                touched_files=changed_files,
+                initial_files=initial["files"],
+                candidate_files=result["files"],
+            )
+            final, report = flow.patch(
+                patch,
+                on_applied=lambda _names: recovery.update_apply_journal_state(self.root, "APPLIED_UNVERIFIED"),
+            )
             if final["status"] != "PASS":
-                raise ValueError(f"写入后的复测未通过，见 {report}")
+                raise recovery.RecoveryStop(
+                    f"补丁已写入工作区但复测未通过（APPLIED_UNVERIFIED），见 {report}",
+                    kind="applied_unverified",
+                    stage="retest",
+                )
             if final.get("revisions", {}) != commits or final.get("suites") != result.get("suites"):
-                raise ValueError("子仓库版本或各套测试与审查时不符")
+                raise recovery.RecoveryStop("补丁已写入工作区但子仓库版本或各套测试与审查时不符（APPLIED_UNVERIFIED）",
+                                            kind="applied_unverified", stage="retest")
             if final.get("tests_ran") != result["tests_ran"] or final["files"] != result["files"]:
-                raise ValueError("复测文件集或执行用例数与审查结果不符")
+                raise recovery.RecoveryStop("补丁已写入工作区但复测文件集或执行用例数与审查结果不符（APPLIED_UNVERIFIED）",
+                                            kind="applied_unverified", stage="retest")
             if bind(self.root, tag, out) != self.receipt:
-                raise ValueError("审查依据在复测期间发生变化")
+                raise recovery.RecoveryStop("审查依据在复测期间发生变化（APPLIED_UNVERIFIED）",
+                                            kind="applied_unverified", stage="retest")
             self.round.finish("retest", str(report.relative_to(self.root)))
             self.round.close()
             flow.review("approve", note, "independent-" + self.reviewer.name)
-            return flow.accept()
-        raise ValueError("自动修复次数已用完，保留工作区原状。\n" + feedback[-600:])
+            accepted_path = flow.accept()
+            recovery.update_apply_journal_state(self.root, "ACCEPTED")
+            return accepted_path
+        raise recovery.RecoveryStop("自动修复次数已用完，保留工作区原状。\n" + feedback[-600:], kind="retries_exhausted", stage="fixer")
 
-    def start(self, task, attempts=2, router=None, resume=None, *, limits=None, fallback=None, usage_from=None):
+    def start(
+        self,
+        task,
+        attempts=2,
+        router=None,
+        resume=None,
+        *,
+        limits=None,
+        fallback=None,
+        usage_from=None,
+        allow_context_supplement=True,
+        allow_replan=False,
+    ):
         self.root.mkdir(parents=True)
         path = self.root / "task.json"
         save(path, task)
         info = dict(provider=self.provider.name, reviewer=self.reviewer.name,
                     model=getattr(self.provider, "model", None), review_model=getattr(self.reviewer, "model", None),
-                    requirement=task["requirement"], status="RUNNING")
+                    requirement=task["requirement"], status="RUNNING", workspace_state="UNTOUCHED")
         state = self.root / "team.json"
         save(state, info)
         primary, reviewer = self.provider, self.reviewer
         try:
+            if resume:
+                prior_apply = recovery.inspect_apply_journal(resume, Path(task["project"]))
+                if prior_apply and prior_apply["state"] in {"APPLYING", "APPLIED_UNVERIFIED"}:
+                    if prior_apply["match"] == "mixed_or_modified":
+                        raise recovery.RecoveryStop(
+                            "上次写回后工作区发生混合或第三方修改，禁止自动覆盖，请先人工核对工作区",
+                            kind="workspace_drift",
+                            stage="resume",
+                        )
+                    if prior_apply["match"] == "matches_candidate":
+                        raise recovery.RecoveryStop(
+                            "上次补丁已写入工作区且当前内容与候选版本一致（APPLIED_UNVERIFIED），不重复套补丁，请直接复测验收",
+                            kind="applied_unverified",
+                            stage="resume",
+                        )
             budget = Budget(self.root, limits or Limits(), fallback, usage_from or resume)
             self.provider = Metered(primary, budget, lambda: self.round)
             self.reviewer = Metered(reviewer, budget, lambda: self.round)
             self.resume = resume
             self.ledger = ReviewLedger(self.root, resume)
-            self.cached = recover(resume, task) if resume else {}
+            self.cached = recover(resume, task, provider=primary) if resume else {}
             if self.cached.get("planner", {}).get("modules"):
                 self.cached.pop("developer", None)
             if resume:
@@ -448,11 +768,42 @@ class Team:
             flow = Workflow(path)
             flow.plan(router)
             with TemporaryDirectory(prefix="harness-team-") as tmp:
-                accepted = self.build(flow, Path(tmp) / "src", attempts)
-            info.update(status="ACCEPTED", acceptance=str(accepted), receipt=self.receipt)
+                accepted = self.build(
+                    flow,
+                    Path(tmp) / "src",
+                    attempts,
+                    allow_context_supplement=allow_context_supplement,
+                    allow_replan=allow_replan,
+                )
+            info.update(status="ACCEPTED", workspace_state="ACCEPTED", acceptance=str(accepted), receipt=self.receipt)
             return accepted
         except (Exception, KeyboardInterrupt) as exc:
-            info.update(status="STOPPED", error=str(exc))
+            journal_path = self.root / "apply-journal.json"
+            ws_state = "UNTOUCHED"
+            if journal_path.is_file():
+                jstate = read(journal_path).get("state")
+                if jstate == "APPLIED_UNVERIFIED":
+                    ws_state = "APPLIED_UNVERIFIED"
+                elif jstate == "APPLYING":
+                    checked_j = recovery.inspect_apply_journal(self.root, Path(task["project"]))
+                    if checked_j and checked_j["match"] == "matches_original":
+                        recovery.update_apply_journal_state(self.root, "ABORTED_BEFORE_WRITE")
+                        ws_state = "UNTOUCHED"
+                    else:
+                        recovery.update_apply_journal_state(self.root, "APPLIED_UNVERIFIED")
+                        ws_state = "APPLIED_UNVERIFIED"
+                elif jstate == "ACCEPTED":
+                    ws_state = "ACCEPTED"
+            failed_stage = exc.stage if isinstance(exc, recovery.RecoveryStop) and exc.stage else None
+            if not failed_stage and hasattr(self, "round"):
+                failed_stage = next((r for r, s in self.round.state.items() if s.get("status") == "RUNNING"), None)
+            info.update(
+                status="STOPPED",
+                error=str(exc),
+                workspace_state=ws_state,
+                failure_kind=exc.kind if isinstance(exc, recovery.RecoveryStop) else "stopped",
+                failed_stage=failed_stage,
+            )
             if hasattr(self, "round"):
                 self.round.stop(str(exc))
             raise

@@ -1,27 +1,61 @@
 """Local job index, fresh evidence and selective recovery of role output."""
 from pathlib import Path
+from .recovery import RecoveryStop, inspect_worker_reply
 from .runner import evidence_files, fingerprint, history, read
 from .workflow import snapshot
 
 
-def recover(root, task):
+def _worker_succeeded(workers: dict | None, role: str) -> bool:
+    if not isinstance(workers, dict):
+        return True
+    entry = workers.get(role)
+    return isinstance(entry, dict) and entry.get("status") == "SUCCEEDED"
+
+
+def recover(root, task, provider=None):
     state = read(root / "team.json")
     if state["status"] != "STOPPED":
         raise ValueError("只允许从已停止的任务重建")
+    if provider is not None:
+        if (state.get("provider"), state.get("model")) != (provider.name, getattr(provider, "model", None)):
+            return {}
     plan_path = root / "00-planner.json"
     if not plan_path.is_file():
         return {}
-    baseline = read(root / ".harness/task.json/plans" / fingerprint(task) / "baseline.json")
+    workers_path = root / "01-workers.json"
+    workers = read(workers_path) if workers_path.is_file() else None
+    if not _worker_succeeded(workers, "planner"):
+        return {}
+    baseline_path = root / ".harness/task.json/plans" / fingerprint(task) / "baseline.json"
+    if not baseline_path.is_file():
+        return {}
+    baseline = read(baseline_path)
     plan = read(plan_path)
+    try:
+        if inspect_worker_reply("planner", plan)["kind"] != "ok":
+            return {}
+    except RecoveryStop:
+        return {}
     current, _ = snapshot(task, Path(task["project"]))
-    for name in plan.get("files", []):
+    watched = set(plan.get("files", []))
+    for mod in plan.get("modules", []) or ():
+        if isinstance(mod, dict):
+            watched.update(p for p in (mod.get("reads") or ()) if isinstance(p, str))
+            watched.update(p for p in (mod.get("writes") or ()) if isinstance(p, str))
+    for name in watched:
         if baseline["files"].get(name) != current["files"].get(name):
             return {}
     reusable = {"planner": plan}
     for role in ("developer", "tester"):
         path = root / f"01-{role}.json"
-        if path.exists():
-            reusable[role] = read(path)
+        if not path.is_file() or not _worker_succeeded(workers, role):
+            continue
+        data = read(path)
+        try:
+            if inspect_worker_reply(role, data)["kind"] == "ok":
+                reusable[role] = data
+        except RecoveryStop:
+            continue
     return reusable
 
 
@@ -58,10 +92,54 @@ def recover_candidate(root, initial):
     return None
 
 
+def _workspace_label(root: Path, state: dict) -> str:
+    ws = state.get("workspace_state")
+    journal_path = root / "apply-journal.json"
+    if journal_path.is_file():
+        j = read(journal_path)
+        jstate = j.get("state")
+        if jstate == "ACCEPTED":
+            return "已写入并完成验收"
+        if jstate in {"APPLIED_UNVERIFIED", "APPLYING"}:
+            touched = "、".join(j.get("touched_files") or ())
+            return f"已写入工作区但未验收（{jstate}，涉及：{touched or '见 apply-journal.json'}）"
+    if state.get("status") == "ACCEPTED" or ws == "ACCEPTED":
+        return "已写入并完成验收"
+    if ws == "APPLIED_UNVERIFIED":
+        return "已写入工作区但未验收（APPLIED_UNVERIFIED）"
+    return "工作区未写入"
+
+
 def summarize(root):
     state = read(root / "team.json")
     lines = ["# " + state["requirement"], "", "**" + state["status"] + "**", "",
              f"实现 {state['provider']} · 审查 {state['reviewer']} · 调度 {state.get('coordinator', '未知')}", ""]
+    ws_text = _workspace_label(root, state)
+    overview = ["## 状态总览", "", f"- 工作区状态：{ws_text}"]
+    if state.get("failed_stage") or state.get("failure_kind"):
+        overview.append(
+            f"- 停止位置：{state.get('failed_stage') or '未指定'}（分类：`{state.get('failure_kind') or 'stopped'}`）"
+        )
+    latest_run = next(history(root / ".harness" / "task.json"), None) or next(history(root / ".harness" / "candidate.json"), None)
+    if isinstance(latest_run, dict):
+        acc = latest_run.get("acceptance")
+        if isinstance(acc, dict) and acc.get("has_structured"):
+            overview.append(
+                f"- 新需求验收：通过 {acc.get('structured_passed', 0)}/{acc.get('structured_total', 0)}，"
+                f"失败 {acc.get('structured_failed', 0)}，未验证 {acc.get('structured_unverified', 0)}"
+            )
+        contracts = latest_run.get("contracts")
+        if isinstance(contracts, dict) and contracts.get("total"):
+            overview.append(
+                f"- 历史业务契约：通过 {contracts.get('passed', 0)}，失败 {contracts.get('failed', 0)}，"
+                f"未验证 {contracts.get('unverified', 0)}，范围外 {contracts.get('out_of_scope', 0)}"
+            )
+    if state.get("status") != "ACCEPTED":
+        if "APPLIED_UNVERIFIED" in ws_text:
+            overview.append("- 建议下一步：先核对 `apply-journal.json` 与工作区文件，确认无第三方改动后直接复测，切勿重复套补丁。")
+        else:
+            overview.append("- 建议下一步：按停止原因补齐输入、确认需求或修复问题后执行 `harness resume`。")
+    lines.extend([*overview, ""])
     if state.get("resumed_from"):
         lines.extend([f"恢复自 {state['resumed_from']}，复用 {', '.join(state['reused']) or '无'}", ""])
     if (root / "replay.json").exists():

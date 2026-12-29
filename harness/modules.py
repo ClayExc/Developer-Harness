@@ -1,10 +1,12 @@
 """Plan a bounded dependency graph of production edits and integrate by dependency."""
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from graphlib import TopologicalSorter
+import json
 from pathlib import Path
 import re
 from tempfile import TemporaryDirectory
 
+from .recovery import RecoveryStop, format_blocked_message, inspect_worker_reply
 from .runner import fingerprint, read, save
 from .source import relative
 from .workflow import now
@@ -124,10 +126,26 @@ class Board:
                 and (self.old / artifact).is_file()):
             data = read(self.old / artifact)
             if fingerprint(data) == previous.get("output"):
-                return data, digest, True
-        return provider("developer", prompt), digest, False
+                try:
+                    if inspect_worker_reply("developer", data, require_edit_body=False)["kind"] == "ok":
+                        return data, digest, True
+                except RecoveryStop:
+                    pass
+        try:
+            data = provider("developer", prompt)
+            inspect_worker_reply("developer", data, require_edit_body=False)
+        except (json.JSONDecodeError, RecoveryStop) as exc:
+            if isinstance(exc, RecoveryStop) and exc.kind != "format_error":
+                raise
+            retry_prompt = (
+                prompt
+                + f"\nPrevious output failed contract validation ({exc}). "
+                "Return a single valid JSON object with edits or a valid status='blocked' object."
+            )
+            data = provider("developer", retry_prompt)
+        return data, digest, False
 
-    def execute(self, provider, prompt_for, apply):
+    def execute(self, provider, prompt_for, apply, *, supplement_for=None):
         graph = TopologicalSorter({k: v["depends_on"] for k, v in self.tasks.items()})
         graph.prepare()
         merged = []
@@ -158,10 +176,38 @@ class Board:
                     row = self.tasks[key]
                     try:
                         data, digest, reused = job.result()
+                        outcome = inspect_worker_reply("developer", data, require_edit_body=False)
+                        if outcome["kind"] == "blocked":
+                            if outcome["reason"] == "missing_context" and supplement_for is not None:
+                                sup_prompt = supplement_for(row, outcome)
+                                data = provider("developer", sup_prompt)
+                                outcome2 = inspect_worker_reply("developer", data, require_edit_body=False)
+                                if outcome2["kind"] == "blocked":
+                                    raise RecoveryStop(
+                                        format_blocked_message(f"developer/{key}", outcome2),
+                                        kind=outcome2["reason"],
+                                        stage=f"developer/{key}",
+                                        affected_requirements=outcome2["affected_requirements"],
+                                        requests=outcome2["requests"],
+                                        evidence=outcome2["evidence"],
+                                    )
+                            else:
+                                raise RecoveryStop(
+                                    format_blocked_message(f"developer/{key}", outcome),
+                                    kind=outcome["reason"],
+                                    stage=f"developer/{key}",
+                                    affected_requirements=outcome["affected_requirements"],
+                                    requests=outcome["requests"],
+                                    evidence=outcome["evidence"],
+                                )
                         edits = data.get("edits") if isinstance(data, dict) else None
                         if (not isinstance(edits, list) or not edits or any(
                                 not isinstance(e, dict) or e.get("path") not in row["file_scope"] for e in edits)):
-                            raise ValueError(f"模块 {key} 未返回有效改动或写入超出范围")
+                            raise RecoveryStop(
+                                f"模块 {key} 未返回有效改动或写入超出范围",
+                                kind="scope_violation",
+                                stage=f"developer/{key}",
+                            )
                         changed = apply(edits)
                         save(self.root / f"module-{key}.json", data)
                         row.update(status="SUCCEEDED", input=digest, output=fingerprint(data),

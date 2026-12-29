@@ -270,7 +270,7 @@ class AcceptanceWorkflowIntegrationTests(unittest.TestCase):
             task2.write_text(json.dumps({
                 "project": ".",
                 "requirement": "确认 ping 探针正常",
-                "include": ["*.py"],
+                "include": ["extra.py", "test_extra.py"],
                 "require_count": True,
                 "acceptance": [
                     {"id": "AC-PING", "title": "ping 返回 pong", "tests": ["test_extra.ExtraTest.test_ping"]},
@@ -280,7 +280,7 @@ class AcceptanceWorkflowIntegrationTests(unittest.TestCase):
             res2, _ = run(task2)
             self.assertEqual(res2["status"], "PASS")
             self.assertEqual(res2["contracts"]["failed"], 0)
-            self.assertEqual(res2["contracts"]["passed"], 1)  # cache.py verified present in snapshot
+            self.assertEqual(res2["contracts"]["out_of_scope"], 1)
 
             # Task 3: later refactor breaks cache.invalidate() while full suite runs -> contract regression flagged!
             (repo / "cache.py").write_text(

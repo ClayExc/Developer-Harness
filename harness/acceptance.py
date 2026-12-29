@@ -465,8 +465,30 @@ def record_contracts(repo: Path, task: dict, result: dict, accepted_at: str) -> 
     return sorted(to_store)
 
 
+def _test_ref_in_snapshot(ref: str, snapshot_files: dict[str, str]) -> bool:
+    """判断测试用例引用所属的测试模块/文件是否存在于本次快照中。"""
+    norm_ref = ref.strip().replace("\\", "/")
+    if not norm_ref:
+        return False
+    snap_keys = set(snapshot_files.keys())
+    snap_stems = {Path(k).stem for k in snap_keys}
+    if "::" in norm_ref:
+        head = norm_ref.split("::", 1)[0].strip()
+        if head in snap_keys or head.lstrip("./") in snap_keys or Path(head).stem in snap_stems:
+            return True
+    if "." in norm_ref:
+        parts = [p for p in norm_ref.split(".") if p]
+        for idx in range(1, len(parts) + 1):
+            if "/".join(parts[:idx]) + ".py" in snap_keys:
+                return True
+        for part in parts:
+            if (part.startswith("test_") or part.endswith("_test")) and part in snap_stems:
+                return True
+    return False
+
+
 def evaluate_contracts(repo: Path, task: dict, result: dict, out: Path) -> dict | None:
-    """对照项目已沉淀的历史业务契约检查本次改动是否造成回归。"""
+    """对照项目已沉淀的历史业务契约检查本次改动是否造成回归或缺少范围内验证证据。"""
     saved = load_contracts(repo)
     if not saved:
         return None
@@ -486,24 +508,39 @@ def evaluate_contracts(repo: Path, task: dict, result: dict, out: Path) -> dict 
         failures: list[str] = []
         missing: list[str] = []
         in_scope_checks = 0
+        file_in_scope = False
 
         for rel in item.get("files") or ():
             if rel in snapshot_files:
                 in_scope_checks += 1
+                file_in_scope = True
                 evidence.append(f"快照含文件 `{rel}`")
             elif not (repo_root / relative(rel)).is_file():
                 in_scope_checks += 1
                 failures.append(f"历史契约必需文件已缺失 `{rel}`")
 
-        for ref in item.get("tests") or ():
-            matched_name, st = _match_test_ref(ref, outcomes)
+        test_refs = list(item.get("tests") or ())
+        test_matches: list[tuple[str, str | None, str | None]] = [
+            (ref, *_match_test_ref(ref, outcomes)) for ref in test_refs
+        ]
+        tests_in_scope = file_in_scope or any(
+            matched is not None or _test_ref_in_snapshot(ref, snapshot_files)
+            for ref, matched, _ in test_matches
+        )
+
+        for ref, matched_name, st in test_matches:
             if matched_name is None:
+                if tests_in_scope:
+                    in_scope_checks += 1
+                    missing.append(f"范围内历史契约测试未运行 `{ref}`")
                 continue
             in_scope_checks += 1
             if st == "PASS":
                 evidence.append(f"{test_source}通过 `{matched_name}`")
             elif st == "SKIPPED":
                 missing.append(f"历史契约测试被跳过 `{matched_name}`")
+            elif st == "AMBIGUOUS":
+                missing.append(f"历史契约测试匹配存在歧义 `{ref}`")
             else:
                 failures.append(f"历史契约测试失败 `{matched_name}`")
 
@@ -524,6 +561,7 @@ def evaluate_contracts(repo: Path, task: dict, result: dict, out: Path) -> dict 
             status = "UNVERIFIED"
         elif in_scope_checks == 0:
             status = "OUT_OF_SCOPE"
+            evidence.append("契约关联文件与测试均不在本次快照范围内")
         else:
             status = "PASS"
 

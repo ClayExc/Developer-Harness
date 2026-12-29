@@ -37,6 +37,7 @@
     "tests/test_metrics.py",
     "tests/test_acceptance.py",
     "tests/test_v101_features.py",
+    "tests/test_exception_recovery.py",
     "harness/assets/SKILL.md",
     "harness/assets/plan-template.md",
     "产品守则.md",

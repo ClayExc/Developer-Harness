@@ -548,6 +548,8 @@ class Workflow:
         contracts = result.get("contracts")
         if isinstance(contracts, dict) and contracts.get("failed"):
             raise ValueError("本次改动破坏了已验收的历史业务契约")
+        if isinstance(contracts, dict) and contracts.get("unverified"):
+            raise ValueError("范围内历史业务契约存在未验证项，不能整体验收通过")
         self.current(result)
         path = out / "acceptance.json"
         if not path.exists():
@@ -562,7 +564,7 @@ class Workflow:
             save(path, payload)
         return path
 
-    def patch(self, patch, repair=False):
+    def patch(self, patch, repair=False, *, on_applied=None):
         """显式应用开发者提供的 Git 补丁。先在选定源码副本试用，拒绝越界。"""
         self.plan()
         if read(self.folder / "baseline.json")["route"]["tier"] == "LIGHT":
@@ -616,6 +618,8 @@ class Workflow:
                     raise ValueError(f"文件不在可修改范围 {name}")
             apply(self.repo, "--check")
             apply(self.repo)
+            if on_applied is not None:
+                on_applied(sorted(names))
         result, out = run(self.path, phase="repair" if repair else "implement")
         (out / "change.patch").write_bytes(data)
         save(out / "change.json", dict(previous=previous, paths=sorted(names)))
