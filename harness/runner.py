@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from xml.etree.ElementTree import ParseError
 
 from .acceptance import (
+    contracts_fingerprint,
     evaluate_acceptance,
     evaluate_contracts,
     format_acceptance_markdown,
@@ -288,12 +289,29 @@ def run(path, ref=None, *, phase="run", scan_changes=False):
                 status = "INCOMPLETE"
                 detail = f"需求验收证据不足（{acc_summary['structured_unverified']} 项结构化验收条件未验证）"
                 result.update(status=status, detail=detail)
-    contracts_summary = evaluate_contracts(repo, task, result, out)
+    contracts_source = (
+        Path(task["contracts_source"])
+        if isinstance(task.get("contracts_source"), str) and task["contracts_source"].strip()
+        else None
+    )
+    try:
+        result["contracts_fingerprint"] = contracts_fingerprint(repo, contracts_file=contracts_source)
+        contracts_summary = evaluate_contracts(repo, task, result, out, contracts_file=contracts_source)
+    except Incomplete as exc:
+        contracts_summary = None
+        if status == "PASS":
+            status = "INCOMPLETE"
+            detail = str(exc)
+            result.update(status=status, detail=detail)
     if contracts_summary is not None:
         result["contracts"] = contracts_summary
         if status == "PASS" and contracts_summary["failed"]:
-            status = "DEGRADED" if any("{observation}" in arg for arg in task["command"]) else "COMMAND_FAILED"
-            detail = f"破坏历史已验收业务契约（失败 {contracts_summary['failed']} 项）"
+            if contracts_summary.get("conflicts"):
+                status = "COMMAND_FAILED"
+                detail = f"存在未授权的历史业务契约冲突（冲突 {contracts_summary['conflicts']} 项）"
+            else:
+                status = "DEGRADED" if any("{observation}" in arg for arg in task["command"]) else "COMMAND_FAILED"
+                detail = f"破坏历史已验收业务契约（失败 {contracts_summary['failed']} 项）"
             result.update(status=status, detail=detail)
         elif status == "PASS" and contracts_summary["unverified"]:
             status = "INCOMPLETE"

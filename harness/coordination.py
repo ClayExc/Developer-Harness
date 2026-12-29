@@ -19,8 +19,11 @@ def load_coordinator(router):
         sys.path.pop(0)
 
 
-def stages(retry, supplement=False):
-    first = {"fixer": []} if retry else {"planner": [], "developer": ["planner"], "tester": ["planner"]}
+def stages(retry, supplement=False, fix_prod=True):
+    if retry:
+        first = {"fixer": []} if fix_prod else {}
+    else:
+        first = {"planner": [], "developer": ["planner"], "tester": ["planner"]}
     if supplement:
         first["supplement"] = []
     return {**first, "test": list(first) if retry else ["developer", "tester"],
@@ -29,10 +32,10 @@ def stages(retry, supplement=False):
 
 class Round:
     """Each agent returns data. Only the parent process edits a source snapshot."""
-    def __init__(self, root, number, requirement, coordinator, supplement=False):
+    def __init__(self, root, number, requirement, coordinator, supplement=False, fix_prod=True):
         self.lock = Lock()
         self.path = root / f"{number:02d}-workers.json"
-        self.tasks = stages(number > 1, supplement)
+        self.tasks = stages(number > 1, supplement, fix_prod)
         self.order = list(TopologicalSorter(self.tasks).static_order())
         self.backend = None
         self.state = {name: {"status": "PENDING", "depends_on": deps} for name, deps in self.tasks.items()}

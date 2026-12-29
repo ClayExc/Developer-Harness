@@ -11,17 +11,19 @@ class ReviewLedger:
         self.open = {}
         if resume and (resume / "reviews.json").is_file():
             previous = read(resume / "reviews.json")
-            self.open = previous["open"]
+            self.open = dict(previous["open"])
+            if resume.resolve() == root.resolve():
+                self.rounds = list(previous.get("rounds") or [])
         elif resume and (resume / "replay.json").is_file():
             # Older jobs could stop before persisting carried review issues.
             origin = read(resume / "team.json").get("resumed_from")
             if origin:
                 from pathlib import Path
-                self.open = read(Path(origin) / "reviews.json")["open"]
+                self.open = dict(read(Path(origin) / "reviews.json")["open"])
         self.carried = dict(self.open)
-        if self.carried:
+        if self.carried and not self.path.exists():
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            save(self.path, dict(carried=self.carried, rounds=[], open=self.open))
+            save(self.path, dict(carried=self.carried, rounds=self.rounds, open=self.open))
 
     def prompt(self, role):
         prior = {key: issue["reason"] for key, issue in self.open.items() if issue["role"] == role}
@@ -74,6 +76,61 @@ class ReviewLedger:
         if unchanged:
             raise ValueError("相同候选版本仍存在未关闭问题，停止重复审查")
         return self.open
+
+
+def validate_plan_ledger(
+    folder,
+    *,
+    require_present: bool = False,
+    expected_fp: str | None = None,
+    last_review: dict | None = None,
+    allow_open: bool = False,
+):
+    """校验计划目录下的 reviews.json 台账：区分首次无台账与已建台账被删除/损坏/替换/仍有未关闭阻塞。"""
+    from pathlib import Path
+
+    root = Path(folder)
+    path = root / "reviews.json"
+    established = bool(isinstance(last_review, dict) and last_review.get("ledger_established"))
+    last_fp = last_review.get("ledger_fingerprint") if isinstance(last_review, dict) else None
+    must_exist = bool(require_present or expected_fp or established)
+
+    if path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction()):
+        raise ValueError("审查台账不允许使用软链接，不能批准或验收")
+    if not path.exists():
+        if must_exist:
+            raise ValueError("已建立的审查台账已缺失或被删除，不能批准或验收")
+        return None, None
+    if not path.is_file():
+        raise ValueError("审查台账路径不是常规文件，不能批准或验收")
+    try:
+        data = read(path)
+    except (OSError, ValueError, TypeError) as exc:
+        raise ValueError(f"审查台账已损坏，不能批准或验收: {exc}") from None
+    if (
+        not isinstance(data, dict)
+        or not isinstance(data.get("open"), dict)
+        or not isinstance(data.get("rounds"), list)
+        or not all(isinstance(r, dict) for r in data["rounds"])
+        or any(
+            not isinstance(v, dict)
+            or not isinstance(v.get("role"), str)
+            or not isinstance(v.get("reason"), str)
+            for v in data["open"].values()
+        )
+    ):
+        raise ValueError("审查台账格式损坏或被篡改，不能批准或验收")
+    cur_fp = fingerprint(data)
+    if expected_fp is not None and cur_fp != expected_fp:
+        raise ValueError("已绑定的审查台账发生变化或被替换，请重新审查")
+    if established and last_fp is not None and cur_fp != last_fp:
+        raise ValueError("已建立的审查台账被外部修改或替换，不能批准或验收")
+    if not allow_open and data["open"]:
+        ids = ", ".join(sorted(data["open"]))
+        raise ValueError(
+            f"当前计划仍有未关闭的审查阻塞 {len(data['open'])} 项（{ids}），必须提供真实修复依据并经复审关闭后才能批准或验收"
+        )
+    return data, cur_fp
 
 
 def verify_ledger(root, tag, result):

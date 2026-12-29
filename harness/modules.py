@@ -1,6 +1,7 @@
 """Plan a bounded dependency graph of production edits and integrate by dependency."""
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from graphlib import TopologicalSorter
+from hashlib import sha256
 import json
 from pathlib import Path
 import re
@@ -106,10 +107,11 @@ def parse_modules(plan, task, manifest, coordinator=None):
 
 
 class Board:
-    def __init__(self, root, tasks, resume=None):
+    def __init__(self, root, tasks, resume=None, *, snapshot_dir=None):
         self.root = root
         self.tasks = tasks
         self.old = resume
+        self.snapshot_dir = Path(snapshot_dir) if snapshot_dir is not None else None
         self.previous = read(resume / "modules.json")["tasks"] if resume and (resume / "modules.json").exists() else {}
         self.chain = longest_remaining_chain(tasks)
         self.persist()
@@ -118,17 +120,33 @@ class Board:
         save(self.root / "modules.json", dict(tasks=self.tasks, critical_path=self.chain,
                                                remaining=longest_remaining_chain(self.tasks)))
 
+    def _supplement_still_valid(self, previous: dict) -> bool:
+        sup_files = previous.get("supplement_files")
+        if not sup_files:
+            return True
+        if not isinstance(sup_files, dict) or self.snapshot_dir is None:
+            return False
+        for rel, expected in sup_files.items():
+            p = self.snapshot_dir / relative(rel)
+            if not p.is_file() or p.is_symlink():
+                return False
+            if sha256(p.read_bytes()).hexdigest() != expected:
+                return False
+        return True
+
     def invoke(self, key, provider, prompt):
         previous = self.previous.get(key, {})
         digest = fingerprint([provider.name, getattr(provider, "model", None), prompt])
         artifact = f"module-{key}.json"
-        if (previous.get("status") == "SUCCEEDED" and previous.get("input") == digest
+        if (previous.get("status") == "SUCCEEDED"
+                and (previous.get("base_input") == digest or previous.get("input") == digest)
+                and self._supplement_still_valid(previous)
                 and (self.old / artifact).is_file()):
             data = read(self.old / artifact)
             if fingerprint(data) == previous.get("output"):
                 try:
                     if inspect_worker_reply("developer", data, require_edit_body=False)["kind"] == "ok":
-                        return data, digest, True
+                        return data, previous.get("input", digest), digest, previous.get("supplement_files") or {}, True
                 except RecoveryStop:
                     pass
         try:
@@ -143,7 +161,7 @@ class Board:
                 "Return a single valid JSON object with edits or a valid status='blocked' object."
             )
             data = provider("developer", retry_prompt)
-        return data, digest, False
+        return data, digest, digest, {}, False
 
     def execute(self, provider, prompt_for, apply, *, supplement_for=None):
         graph = TopologicalSorter({k: v["depends_on"] for k, v in self.tasks.items()})
@@ -175,11 +193,16 @@ class Board:
                     key = jobs.pop(job)
                     row = self.tasks[key]
                     try:
-                        data, digest, reused = job.result()
+                        data, final_digest, base_digest, sup_hashes, reused = job.result()
                         outcome = inspect_worker_reply("developer", data, require_edit_body=False)
                         if outcome["kind"] == "blocked":
                             if outcome["reason"] == "missing_context" and supplement_for is not None:
-                                sup_prompt = supplement_for(row, outcome)
+                                sup_res = supplement_for(row, outcome)
+                                if isinstance(sup_res, tuple):
+                                    sup_prompt, sup_hashes = sup_res
+                                else:
+                                    sup_prompt, sup_hashes = sup_res, {}
+                                final_digest = fingerprint([provider.name, getattr(provider, "model", None), sup_prompt])
                                 data = provider("developer", sup_prompt)
                                 outcome2 = inspect_worker_reply("developer", data, require_edit_body=False)
                                 if outcome2["kind"] == "blocked":
@@ -210,8 +233,10 @@ class Board:
                             )
                         changed = apply(edits)
                         save(self.root / f"module-{key}.json", data)
-                        row.update(status="SUCCEEDED", input=digest, output=fingerprint(data),
-                                   reused=reused, changed=changed)
+                        row.update(status="SUCCEEDED", input=final_digest, base_input=base_digest,
+                                   output=fingerprint(data), reused=reused, changed=changed)
+                        if sup_hashes:
+                            row["supplement_files"] = sup_hashes
                         graph.done(key)
                         merged.extend(edits)
                     except Exception as exc:

@@ -9,9 +9,10 @@ import shutil
 import subprocess
 from tempfile import TemporaryDirectory
 from time import sleep
+from typing import Any
 
-from . import acceptance, context, diffing, guard
-from .convergence import ReviewLedger
+from . import acceptance, context, diffing, guard, recovery
+from .convergence import ReviewLedger, validate_plan_ledger
 from .integrations import ASSETS, route
 from .runner import checked, evidence_files, fingerprint, history, read, run, save
 from .source import prepare, relative
@@ -127,8 +128,86 @@ class Workflow:
             raise ValueError("请按当前任务配置重新 run")
         return result, self.base / result["id"]
 
+    def _read_last_review(self):
+        last_review_path = self.folder / "last-review.json"
+        if not last_review_path.exists():
+            return None
+        if last_review_path.is_symlink() or not last_review_path.is_file():
+            raise ValueError("计划审查检查点 last-review.json 无效")
+        try:
+            data = read(last_review_path)
+        except (OSError, ValueError, TypeError) as exc:
+            raise ValueError(f"计划审查检查点 last-review.json 已损坏: {exc}") from None
+        if not isinstance(data, dict):
+            raise ValueError("计划审查检查点 last-review.json 格式无效")
+        return data
+
+    def _verify_contracts_state(self, result, out):
+        if "contracts_fingerprint" not in result:
+            return
+        pre_fp = result.get("contracts_fingerprint")
+        cur_contracts, cur_cfp = acceptance.load_contracts_strict(acceptance.contracts_path(self.repo))
+        acc_path = out / "acceptance.json"
+        if not acc_path.exists():
+            if cur_cfp != pre_fp:
+                if any(
+                    isinstance(c, dict) and c.get("accepted_run") == result["id"]
+                    for c in cur_contracts.values()
+                ):
+                    raise ValueError(
+                        "历史业务契约已写入本轮记录但缺少 acceptance.json（疑似写入中断），请核对 .harness/contracts.json 后重新执行检查"
+                    )
+                raise ValueError("历史业务契约已变化，需要重新执行检查")
+            return
+        if acc_path.is_symlink() or not acc_path.is_file():
+            raise ValueError("验收记录 acceptance.json 无效")
+        try:
+            acc_data = read(acc_path)
+        except (OSError, ValueError, TypeError) as exc:
+            raise ValueError(f"验收记录 acceptance.json 已损坏: {exc}") from None
+        if not isinstance(acc_data, dict):
+            raise ValueError("验收记录 acceptance.json 格式无效")
+        review_path = out / "review.json"
+        if not review_path.is_file():
+            raise ValueError("缺少本轮审查记录，无法校验已验收的契约转换")
+        try:
+            review_data = read(review_path)
+        except (OSError, ValueError, TypeError) as exc:
+            raise ValueError(f"本轮审查记录已损坏: {exc}") from None
+        expected_binding = fingerprint(result)
+        if (
+            acc_data.get("status") != "ACCEPTED"
+            or acc_data.get("run_id") != result["id"]
+            or acc_data.get("task_id") != self.key
+            or acc_data.get("review") != review_data
+            or review_data.get("verdict") != "approve"
+            or review_data.get("binding") != expected_binding
+        ):
+            raise ValueError("验收记录与当前运行或审查绑定不一致，请重新核验")
+        transition = acc_data.get("contracts_transition")
+        if transition is not None:
+            if not isinstance(transition, dict):
+                raise ValueError("验收记录中的契约转换信息格式无效")
+            rec_ids = transition.get("recorded_ids")
+            if (
+                transition.get("before_fingerprint") != pre_fp
+                or transition.get("run_id") != result["id"]
+                or transition.get("binding") != expected_binding
+                or not isinstance(rec_ids, list)
+                or cur_cfp != transition.get("after_fingerprint")
+            ):
+                raise ValueError("历史业务契约已变化，需要重新执行检查")
+            for cid in rec_ids:
+                entry = cur_contracts.get(cid)
+                if not isinstance(entry, dict) or entry.get("accepted_run") != result["id"]:
+                    raise ValueError("历史业务契约已变化，需要重新执行检查")
+            return
+        if cur_cfp != pre_fp:
+            raise ValueError("历史业务契约已变化，需要重新执行检查")
+
     def current(self, result):
-        if evidence_files(self.base / result["id"]) != result.get("evidence"):
+        out = self.base / result["id"]
+        if evidence_files(out) != result.get("evidence"):
             raise ValueError("本轮证据已缺失或改变，请重新执行检查")
         ref = None if result["source"] == "工作区快照" else result["source"]
         state, missing = snapshot(self.task, self.repo, ref)
@@ -138,6 +217,88 @@ class Workflow:
             raise ValueError("源码或版本已变化，需要重新执行检查")
         if fingerprint(read(self.path)) != result["task_id"]:
             raise ValueError("任务已变更，需要重新制定计划")
+        self._verify_contracts_state(result, out)
+
+    def _validate_approval_gate(
+        self,
+        result,
+        out,
+        *,
+        guard_report=None,
+        incomplete_reason=None,
+        acc_summary=None,
+        contracts_summary=None,
+        review_record=None,
+        for_manual_approve=False,
+        fresh_ledger_fp=None,
+    ):
+        if result["status"] != "PASS":
+            raise ValueError("未通过的运行不能批准" if for_manual_approve else "本轮测试未通过")
+        self.current(result)
+        if incomplete_reason:
+            raise ValueError("审查证据不足（INCOMPLETE）：" + incomplete_reason)
+        if guard_report is None:
+            patch_file = out / "change.patch"
+            if not patch_file.is_file():
+                patch_file = out / "review.patch"
+            readonly = self.task.get("readonly_files", ())
+            if patch_file.is_file():
+                patch_text = patch_file.read_text(encoding="utf8", errors="replace")
+                guard_report = guard.scan_diff(patch_text, protected_files=readonly)
+            else:
+                baseline_path = self.folder / "baseline.json"
+                if baseline_path.is_file():
+                    base_files = read(baseline_path).get("files", {})
+                    cur_files = result.get("files", {})
+                    chg = sorted(
+                        p for p in base_files.keys() | cur_files.keys()
+                        if base_files.get(p) != cur_files.get(p)
+                    )
+                    blocks = guard.scan_paths(chg, readonly)
+                    guard_report = {"blocking": blocks, "summary": f"阻断 {len(blocks)} 项" if blocks else ""}
+        if isinstance(guard_report, dict) and guard_report.get("blocking"):
+            raise ValueError("变更门禁存在阻断项，不能批准：" + str(guard_report.get("summary") or ""))
+        eff_acc = acc_summary if acc_summary is not None else result.get("acceptance")
+        if isinstance(eff_acc, dict) and eff_acc.get("has_structured"):
+            if eff_acc.get("structured_failed") or eff_acc.get("structured_unverified"):
+                raise ValueError("需求验收条件未全部通过或缺少证据，不能批准")
+        eff_contracts = contracts_summary if contracts_summary is not None else result.get("contracts")
+        if isinstance(eff_contracts, dict) and eff_contracts.get("failed"):
+            raise ValueError("本次改动破坏了已验收的历史业务契约")
+        if isinstance(eff_contracts, dict) and eff_contracts.get("unverified"):
+            raise ValueError("范围内历史业务契约存在未验证项，不能整体验收通过")
+        last_review = self._read_last_review()
+        if for_manual_approve:
+            existing_rev_path = out / "review.json"
+            if existing_rev_path.is_file():
+                try:
+                    existing_rev = read(existing_rev_path)
+                except (OSError, ValueError, TypeError) as exc:
+                    raise ValueError(f"当前审查记录已损坏: {exc}") from None
+                if isinstance(existing_rev, dict) and existing_rev.get("verdict") == "changes":
+                    raise ValueError("当前运行存在未解决的审查阻塞（changes），禁止用手动批准覆盖，请修复并重新运行后复审")
+            if (
+                isinstance(last_review, dict)
+                and last_review.get("verdict") == "changes"
+                and last_review.get("files") == result.get("files")
+            ):
+                raise ValueError("自上次审查要求修改后源码未发生变化，不能手动批准")
+        if fresh_ledger_fp is not None:
+            return validate_plan_ledger(
+                self.folder,
+                require_present=True,
+                expected_fp=fresh_ledger_fp,
+                last_review=None,
+                allow_open=False,
+            )
+        expected_fp = review_record.get("ledger_fingerprint") if isinstance(review_record, dict) else None
+        return validate_plan_ledger(
+            self.folder,
+            require_present=bool(expected_fp),
+            expected_fp=expected_fp,
+            last_review=last_review,
+            allow_open=False,
+        )
 
     def status(self):
         if not (self.folder / "plan.md").exists():
@@ -154,23 +315,66 @@ class Workflow:
             return str(exc), out / "report.md"
         if not (out / "review.json").exists():
             return "待审查", out / "report.md"
-        review = read(out / "review.json")
+        try:
+            review = read(out / "review.json")
+        except (OSError, ValueError, TypeError) as exc:
+            return f"审查记录已损坏: {exc}", out / "review.json"
         if review["verdict"] != "approve":
             return "审查要求修改", out / "review.json"
         if review["binding"] != fingerprint(result):
             return "审查依据已变化", out / "review.json"
+        try:
+            last_review = self._read_last_review()
+            validate_plan_ledger(
+                self.folder,
+                require_present=bool(review.get("ledger_fingerprint")),
+                expected_fp=review.get("ledger_fingerprint"),
+                last_review=last_review,
+                allow_open=False,
+            )
+        except ValueError as exc:
+            return str(exc), out / "review.json"
         if (out / "acceptance.json").exists():
             return "已验收", out / "acceptance.json"
         return "待验收", out / "review.json"
 
-    def _save_review_checkpoint(self, result, verdict, changed):
-        save(self.folder / "last-review.json", dict(
+    def _save_review_checkpoint(
+        self,
+        result,
+        verdict,
+        changed,
+        *,
+        ledger_established=None,
+        ledger_fingerprint=None,
+    ):
+        prev = None
+        last_path = self.folder / "last-review.json"
+        if last_path.is_file():
+            try:
+                prev = read(last_path)
+            except (OSError, ValueError, TypeError):
+                prev = None
+        established = bool(
+            ledger_established
+            or (isinstance(prev, dict) and prev.get("ledger_established"))
+        )
+        eff_fp = (
+            ledger_fingerprint
+            if ledger_fingerprint is not None
+            else (prev.get("ledger_fingerprint") if isinstance(prev, dict) else None)
+        )
+        payload = dict(
             run_id=result["id"],
             verdict=verdict,
             files=result.get("files", {}),
             changed=list(changed),
             at=now(),
-        ))
+        )
+        if established:
+            payload["ledger_established"] = True
+        if eff_fp is not None:
+            payload["ledger_fingerprint"] = eff_fp
+        save(last_path, payload)
         snap_dir = self.folder / "last-review-files"
         if verdict == "changes":
             diffing.replace_snapshot_dir(self.repo, result.get("files", {}), snap_dir)
@@ -330,6 +534,8 @@ class Workflow:
                 ))
                 self._save_review_checkpoint(result, "changes", changed)
                 return guide
+            prior_last = self._read_last_review()
+            validate_plan_ledger(self.folder, last_review=prior_last, allow_open=True)
             ledger = ReviewLedger(
                 self.folder,
                 resume=self.folder if (self.folder / "reviews.json").is_file() else None,
@@ -342,7 +548,8 @@ class Workflow:
                 '{"gate":"REVIEW_VERDICT: blocking=0","note":"specific evidence in the language of the request"}. '
                 "If blocked, set blocking to the number of fixes and include a blockers array of that many "
                 "distinct strings, one concrete issue per string. "
-                "Do not repeat the example if blocked.\n"
+                "Do not repeat the example if blocked. "
+                + recovery.BLOCKED_PROTOCOL_HINT + "\n"
             )
             prompts = {
                 "reviewer": (ASSETS / "verification-gap.md").read_text(encoding="utf8").split("## Sequence")[0],
@@ -400,34 +607,60 @@ class Workflow:
                 context_parts.append(f"Project principles (产品守则.md):\n{review_principles}")
             context_body = "\n\n".join(context_parts)
 
-            def _run_referee_pass(body: str, suffix: str = "") -> dict:
+            def _invoke_referee_role(role: str, full_prompt: str, suffix: str) -> tuple[str, Any]:
+                attempts_left = 1
+                active_prompt = full_prompt
+                while True:
+                    try:
+                        reply = provider(role, active_prompt)
+                        outcome = recovery.inspect_worker_reply(role, reply)
+                        if outcome["kind"] == "blocked":
+                            save(out / f"referee-{role}{suffix}-blocked.json", reply)
+                            return ("blocked", outcome)
+                        count, _ = parse_verdict(reply.get("gate"))
+                        save(out / f"referee-{role}{suffix}.json", reply)
+                        return ("ok", (count, reply))
+                    except (json.JSONDecodeError, recovery.RecoveryStop, ValueError) as exc:
+                        is_format = isinstance(exc, json.JSONDecodeError) or (
+                            isinstance(exc, recovery.RecoveryStop) and exc.kind == "format_error"
+                        )
+                        if is_format and attempts_left > 0:
+                            attempts_left -= 1
+                            active_prompt = (
+                                full_prompt
+                                + f"\nPrevious review response failed contract validation ({exc}). "
+                                "Return a valid JSON review verdict OR a valid status='blocked' object without gate."
+                            )
+                            continue
+                        save(out / f"referee-{role}{suffix}-error.json", {"role": role, "error": str(exc)})
+                        return ("error", exc)
+
+            def _run_referee_pass(body: str, suffix: str = "") -> tuple[dict, list[tuple[str, str, Any]]]:
                 pass_decisions = {}
+                pass_issues: list[tuple[str, str, Any]] = []
                 with ThreadPoolExecutor(max_workers=len(prompts)) as pool:
                     jobs = {
                         role: pool.submit(
-                            provider,
+                            _invoke_referee_role,
                             role,
                             common + lens_text + ledger.prompt(role) + "\n" + body,
+                            suffix,
                         )
                         for role, lens_text in prompts.items()
                     }
                     for role, job in jobs.items():
-                        reply = job.result()
-                        if not isinstance(reply, dict):
-                            raise ValueError(f"{role} 必须返回 JSON 对象")
-                        save(out / f"referee-{role}{suffix}.json", reply)
-                        count, _ = parse_verdict(reply.get("gate"))
-                        reply_note = reply.get("note")
-                        if not isinstance(reply_note, str) or not reply_note.strip():
-                            raise ValueError("审查缺少依据")
-                        pass_decisions[role] = (count, reply)
-                return pass_decisions
+                        kind, payload = job.result()
+                        if kind == "ok":
+                            pass_decisions[role] = payload
+                        else:
+                            pass_issues.append((role, kind, payload))
+                return pass_decisions, pass_issues
 
-            decisions = _run_referee_pass(context_body)
+            decisions, pass_issues = _run_referee_pass(context_body)
             covered_files = set(active_coverage["included_files"]) | set(active_coverage["truncated_files"])
             remaining_code = list(active_coverage["omitted_code_files"])
             chunks_reviewed = 1
-            while remaining_code and chunks_reviewed < diffing.MAX_REVIEW_DIFF_CHUNKS:
+            while not pass_issues and remaining_code and chunks_reviewed < diffing.MAX_REVIEW_DIFF_CHUNKS:
                 next_cov = diffing.pack_diff_for_review(
                     active_diff_text,
                     max_chars=active_cap,
@@ -446,7 +679,7 @@ class Workflow:
                     f"Test summary:\n{test_summary}",
                     f"Diff chunk:\n{next_cov['text']}",
                 ])
-                chunk_decisions = _run_referee_pass(chunk_body, suffix=f"-chunk{chunks_reviewed}")
+                chunk_decisions, chunk_issues = _run_referee_pass(chunk_body, suffix=f"-chunk{chunks_reviewed}")
                 for role, (c_count, c_reply) in chunk_decisions.items():
                     base_count, base_reply = decisions[role]
                     merged_count = base_count + c_count
@@ -458,6 +691,9 @@ class Workflow:
                         merged_reply["gate"] = f"REVIEW_VERDICT: blocking={merged_count}"
                         merged_reply["note"] = f"{base_reply['note'].strip()} | [chunk {chunks_reviewed}] {c_reply['note'].strip()}"
                     decisions[role] = (merged_count, merged_reply)
+                if chunk_issues:
+                    pass_issues.extend(chunk_issues)
+                    break
                 covered_files.update(chunk_files)
                 remaining_code = list(next_cov["omitted_code_files"])
 
@@ -471,8 +707,55 @@ class Workflow:
                 result["id"],
                 decisions,
                 current_texts,
+            ) if decisions else dict(ledger.open)
+            ledger_fp = (
+                fingerprint(read(self.folder / "reviews.json"))
+                if (self.folder / "reviews.json").is_file()
+                else None
             )
+            if pass_issues:
+                (out / "review.json").unlink(missing_ok=True)
+                role, kind, payload = pass_issues[0]
+                if kind == "blocked":
+                    msg = recovery.format_blocked_message(role, payload)
+                    rec = dict(
+                        verdict="changes", note=msg, reviewer=f"independent-{getattr(provider, 'name', 'provider')}",
+                        at=now(), run_id=result["id"], binding=fingerprint(result), blocked_role=role,
+                    )
+                    if ledger_fp is not None:
+                        rec["ledger_fingerprint"] = ledger_fp
+                    save(out / "review.json", rec)
+                    self._save_review_checkpoint(
+                        result, "changes", changed,
+                        ledger_established=ledger_fp is not None,
+                        ledger_fingerprint=ledger_fp,
+                    )
+                    raise recovery.RecoveryStop(
+                        msg, kind=payload["reason"], stage=role,
+                        affected_requirements=payload["affected_requirements"],
+                        requests=payload["requests"], evidence=payload["evidence"],
+                    )
+                if ledger_fp is not None:
+                    self._save_review_checkpoint(
+                        result, "changes", changed,
+                        ledger_established=True,
+                        ledger_fingerprint=ledger_fp,
+                    )
+                if isinstance(payload, Exception):
+                    raise payload
+                raise recovery.RecoveryStop(str(payload), kind="format_error", stage=role)
             final_verdict = "changes" if (open_issues or remaining_code) else "approve"
+            if final_verdict == "approve":
+                self._validate_approval_gate(
+                    result,
+                    out,
+                    guard_report=guard_report,
+                    incomplete_reason=incomplete_reason,
+                    acc_summary=acc_summary,
+                    contracts_summary=contracts_summary,
+                    for_manual_approve=False,
+                    fresh_ledger_fp=ledger_fp,
+                )
             note_lines = []
             for role, (count, data) in decisions.items():
                 detail = data["note"].strip()
@@ -505,6 +788,8 @@ class Workflow:
                 run_id=result["id"],
                 binding=fingerprint(result),
             )
+            if ledger_fp is not None:
+                review_record["ledger_fingerprint"] = ledger_fp
             if active_coverage["is_partial"] or chunks_reviewed > 1:
                 review_record["diff_coverage"] = dict(
                     chunks_reviewed=chunks_reviewed,
@@ -515,21 +800,35 @@ class Workflow:
                     partial_diff=bool(remaining_code),
                 )
             save(out / "review.json", review_record)
-            self._save_review_checkpoint(result, final_verdict, changed)
+            self._save_review_checkpoint(
+                result,
+                final_verdict,
+                changed,
+                ledger_established=ledger_fp is not None,
+                ledger_fingerprint=ledger_fp,
+            )
             return guide
         if verdict:
             if verdict not in {"approve", "changes"} or not note or not note.strip():
                 raise ValueError("需要审查结论和具体依据")
+            ledger_fp = None
             if verdict == "approve":
-                if result["status"] != "PASS":
-                    raise ValueError("未通过的运行不能批准")
-                self.current(result)
-                if incomplete_reason:
-                    raise ValueError("审查证据不足（INCOMPLETE）：" + incomplete_reason)
+                _, ledger_fp = self._validate_approval_gate(
+                    result,
+                    out,
+                    guard_report=guard_report,
+                    incomplete_reason=incomplete_reason,
+                    acc_summary=acc_summary,
+                    contracts_summary=contracts_summary,
+                    for_manual_approve=True,
+                )
             if (out / "acceptance.json").exists():
                 raise ValueError("验收已归档，请重新 run")
-            save(out / "review.json", dict(verdict=verdict, note=note, reviewer=reviewer,
-                                          at=now(), run_id=result["id"], binding=fingerprint(result)))
+            rec = dict(verdict=verdict, note=note, reviewer=reviewer,
+                       at=now(), run_id=result["id"], binding=fingerprint(result))
+            if ledger_fp is not None:
+                rec["ledger_fingerprint"] = ledger_fp
+            save(out / "review.json", rec)
             self._save_review_checkpoint(result, verdict, changed)
         return guide
 
@@ -537,31 +836,60 @@ class Workflow:
         result, out = self.latest()
         if not (out / "review.json").exists():
             raise ValueError("缺少本轮审查记录")
-        review = read(out / "review.json")
-        if (result["status"] != "PASS" or review["verdict"] != "approve"
-                or review["binding"] != fingerprint(result)):
+        try:
+            review = read(out / "review.json")
+        except (OSError, ValueError, TypeError) as exc:
+            raise ValueError(f"本轮审查记录已损坏: {exc}") from None
+        if (
+            not isinstance(review, dict)
+            or result["status"] != "PASS"
+            or review.get("verdict") != "approve"
+            or review.get("binding") != fingerprint(result)
+        ):
             raise ValueError("本轮测试或审查未通过")
-        acc = result.get("acceptance")
-        if isinstance(acc, dict) and acc.get("has_structured"):
-            if acc.get("structured_failed") or acc.get("structured_unverified"):
-                raise ValueError("需求验收条件未全部通过或缺少证据")
-        contracts = result.get("contracts")
-        if isinstance(contracts, dict) and contracts.get("failed"):
-            raise ValueError("本次改动破坏了已验收的历史业务契约")
-        if isinstance(contracts, dict) and contracts.get("unverified"):
-            raise ValueError("范围内历史业务契约存在未验证项，不能整体验收通过")
-        self.current(result)
+        self._validate_approval_gate(result, out, review_record=review)
         path = out / "acceptance.json"
-        if not path.exists():
-            accepted_at = now()
-            payload = dict(at=accepted_at, run_id=result["id"], task_id=self.key,
-                           commit=result.get("commit"), review=review, status="ACCEPTED")
-            if acc is not None:
-                payload["acceptance"] = acc
-            recorded = acceptance.record_contracts(self.repo, self.task, result, accepted_at)
-            if recorded:
-                payload["recorded_contracts"] = recorded
-            save(path, payload)
+        if path.exists():
+            try:
+                existing_acc = read(path)
+            except (OSError, ValueError, TypeError) as exc:
+                raise ValueError(f"验收记录 acceptance.json 已损坏: {exc}") from None
+            if (
+                not isinstance(existing_acc, dict)
+                or existing_acc.get("status") != "ACCEPTED"
+                or existing_acc.get("run_id") != result["id"]
+                or existing_acc.get("task_id") != self.key
+                or existing_acc.get("review") != review
+            ):
+                raise ValueError("既有验收记录与当前审查或运行不一致")
+            return path
+        acc = result.get("acceptance")
+        accepted_at = now()
+        pre_fp = result.get("contracts_fingerprint")
+        payload = dict(at=accepted_at, run_id=result["id"], task_id=self.key,
+                       commit=result.get("commit"), review=review, status="ACCEPTED")
+        if acc is not None:
+            payload["acceptance"] = acc
+        recorded = acceptance.record_contracts(
+            self.repo,
+            self.task,
+            result,
+            accepted_at,
+            expected_pre_fingerprint=pre_fp,
+        )
+        post_fp = acceptance.contracts_fingerprint(self.repo)
+        if recorded or post_fp != pre_fp:
+            payload["recorded_contracts"] = recorded
+            payload["contracts_transition"] = dict(
+                before_fingerprint=pre_fp,
+                after_fingerprint=post_fp,
+                recorded_ids=recorded,
+                run_id=result["id"],
+                binding=fingerprint(result),
+            )
+        tmp = out / "acceptance.tmp"
+        save(tmp, payload)
+        tmp.replace(path)
         return path
 
     def patch(self, patch, repair=False, *, on_applied=None):

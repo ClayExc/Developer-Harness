@@ -152,9 +152,17 @@ def build_python_graph(repo: Path, files: list[str] | set[str]) -> dict:
         imports[rel] = deps
         for dep in deps:
             callers.setdefault(dep, set()).add(rel)
-        symbols[rel] = sorted({
+        syms = {
             n.name for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
-        })
+        }
+        for n in tree.body:
+            if isinstance(n, ast.Assign):
+                for tgt in n.targets:
+                    if isinstance(tgt, ast.Name) and not tgt.id.startswith("_"):
+                        syms.add(tgt.id)
+            elif isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name) and not n.target.id.startswith("_"):
+                syms.add(n.target.id)
+        symbols[rel] = sorted(syms)
     return {"imports": imports, "callers": {f: sorted(callers[f]) for f in py_files}, "symbols": symbols}
 
 

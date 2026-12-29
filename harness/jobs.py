@@ -12,6 +12,19 @@ def _worker_succeeded(workers: dict | None, role: str) -> bool:
     return isinstance(entry, dict) and entry.get("status") == "SUCCEEDED"
 
 
+def _supplement_hashes_valid(path: Path, current_files: dict[str, str]) -> bool:
+    if not path.is_file():
+        return True
+    try:
+        sup = read(path)
+    except (OSError, ValueError):
+        return False
+    hashes = sup.get("file_hashes")
+    if not isinstance(hashes, dict) or not hashes:
+        return not bool(sup.get("resolved"))
+    return all(current_files.get(rel) == digest for rel, digest in hashes.items())
+
+
 def recover(root, task, provider=None):
     state = read(root / "team.json")
     if state["status"] != "STOPPED":
@@ -50,6 +63,8 @@ def recover(root, task, provider=None):
         path = root / f"01-{role}.json"
         if not path.is_file() or not _worker_succeeded(workers, role):
             continue
+        if role == "developer" and not _supplement_hashes_valid(root / "01-developer-supplement.json", current["files"]):
+            continue
         data = read(path)
         try:
             if inspect_worker_reply(role, data)["kind"] == "ok":
@@ -63,6 +78,9 @@ def recover_candidate(root, initial):
     """Replay only the most recent tested candidate, never a prior approval."""
     if not root:
         return None
+    for sup_path in [root / "01-developer-supplement.json", *sorted(root.glob("module-*-supplement.json"))]:
+        if not _supplement_hashes_valid(sup_path, initial):
+            return None
     base = root / ".harness/candidate.json"
     prior = list(history(base))
     if not prior or prior[-1].get("phase") != "baseline" or prior[-1].get("files") != initial:
